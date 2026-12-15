@@ -1,0 +1,12 @@
+[package]
+name = "ipa-account"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+isideload = "=0.6.4"
+tokio = { version = "1", features = ["full"] }
+serde_json = "1"
+rootcause = "0.13"
+idevice = {version="=0.1.68",default-features=false,features=["ring","usbmuxd"]}
+rustls = {version="0.23",default-features=false,features=["ring","std","tls12"]}
