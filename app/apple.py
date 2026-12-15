@@ -79,7 +79,7 @@ class Session:
             meta = read_ipa(path)
             bundle = unpack(path, Path(folder), allow_nested=True)
             reply = self.exchange(
-                {"action": "install", "path": str(bundle), "udid": udid}, 600
+                {"action": "install", "path": str(bundle), "udid": udid}, 1800
             )
             if reply["event"] != "installed":
                 raise ValueError("Установка не подтверждена.")

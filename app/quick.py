@@ -12,6 +12,7 @@ from . import history, usb, vault
 from .apple import Session
 from .catalog import Catalog
 from .desktop import Window
+from .limits import check_usb_entries
 from .preflight import check
 from .signing import sign
 from .verify import cms_data
@@ -102,6 +103,7 @@ class Installer:
         self.catalog = Catalog(folder)
         self.pool = ThreadPoolExecutor(max_workers=1)
         self.phone = self.path = self.settings = None
+        self.probe = usb.DeviceProbe()
         self.passwords = {}
         self.busy = False
         root.title("IPA Desk")
@@ -385,11 +387,11 @@ class Installer:
     def poll(self):
         def result(job):
             self.phone = None if job.exception() else job.result()
-            label = "Подключите iPhone по USB и разблокируйте его."
+            label = "Подключите iPhone по USB, разблокируйте и нажмите «Доверять» на телефоне."
             if job.exception():
                 label = str(job.exception())
             elif self.phone:
-                label = f"iPhone подключён · iOS {self.phone['ProductVersion']}"
+                label = f"iPhone подключён по USB · iOS {self.phone['ProductVersion']}"
             self.connection.configure(text=label)
             self.update()
             self.root.after(3000, self.poll)
@@ -397,7 +399,7 @@ class Installer:
         if self.busy:
             self.root.after(2000, self.poll)
         else:
-            self.async_call(usb.device, result)
+            self.async_call(self.probe, result)
 
     def start(self, row=None):
         source = self.catalog.folder / row.file_name if row else self.path
@@ -449,6 +451,8 @@ class Installer:
                     if pair
                     else path
                 )
+                with ZipFile(output) as ipa:
+                    check_usb_entries(ipa)
                 usb.install(udid, output, meta)
                 history.record(
                     self.catalog, bid, udid, None, history.expiration(output)

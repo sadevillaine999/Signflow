@@ -1,9 +1,64 @@
+import ctypes
 import json
+import os
 import subprocess
 import sys
 from functools import cache
 from hashlib import file_digest
 from pathlib import Path
+
+
+class BridgeUnavailable(ValueError):
+    """Windows cannot reach the local Apple USB service."""
+
+
+def installed(family):
+    count = ctypes.c_uint()
+    size = ctypes.c_uint()
+    status = ctypes.windll.kernel32.GetPackagesByPackageFamily(
+        family, ctypes.byref(count), None, ctypes.byref(size), None
+    )
+    return status in (0, 122) and count.value > 0
+
+
+def launch_apple():
+    for family, app_id, name in (
+        ("AppleInc.AppleDevices_nzyj5cx40ttqa", "App", "Устройства Apple"),
+        ("AppleInc.iTunes_nzyj5cx40ttqa", "iTunes", "iTunes"),
+    ):
+        if installed(family):
+            os.startfile(f"shell:AppsFolder\\{family}!{app_id}")
+            return name
+    for key in ("ProgramFiles", "ProgramFiles(x86)"):
+        if key in os.environ:
+            path = Path(os.environ[key]) / "iTunes" / "iTunes.exe"
+            if path.is_file():
+                os.startfile(path)
+                return "iTunes"
+    return None
+
+
+class DeviceProbe:
+    def __init__(self):
+        self.message = None
+
+    def __call__(self):
+        try:
+            phone = device()
+        except BridgeUnavailable as exc:
+            if not self.message:
+                try:
+                    name = launch_apple()
+                    self.message = (
+                        f"Откройте «{name}» и завершите настройку подключения по USB."
+                        if name
+                        else "Установите «Устройства Apple» из Microsoft Store и откройте приложение."
+                    )
+                except OSError:
+                    self.message = "Не удалось запустить программу Apple. Откройте «Устройства Apple» или iTunes вручную."
+            raise BridgeUnavailable(self.message) from exc
+        self.message = None
+        return phone
 
 
 @cache
@@ -42,8 +97,8 @@ def command(*args, timeout=12):
         if isinstance(r, dict) and r.get("level") in {"ERROR", "FATAL"}
     ]
     if proc.returncode or errors:
-        if "27015" in logs:
-            raise ValueError(
+        if "127.0.0.1:27015" in logs:
+            raise BridgeUnavailable(
                 "Откройте «Устройства Apple» в Windows и подключите iPhone по USB."
             )
         if args[0] == "install":
@@ -80,7 +135,7 @@ def install(udid, path, meta):
     if not current or current["Udid"] != udid:
         raise ValueError("Устройство отключено или заменено.")
     target = f"--udid={udid}"
-    events = command("install", target, f"--path={path}", timeout=600)
+    events = command("install", target, f"--path={path}", timeout=1800)
     if not any(
         isinstance(e, dict) and e.get("msg") == "installation successful"
         for e in events

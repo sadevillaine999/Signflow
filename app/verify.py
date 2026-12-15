@@ -1,6 +1,9 @@
 import plistlib
-from hashlib import sha256
+from hashlib import file_digest, sha256
+from mmap import ACCESS_READ, mmap
+from shutil import copyfileobj
 from struct import unpack_from
+from tempfile import TemporaryFile
 from zipfile import ZipFile
 
 from asn1crypto.cms import ContentInfo
@@ -118,7 +121,11 @@ def verify_ipa(path, cert, profile):
         exe = plistlib.loads(info)["CFBundleExecutable"]
         require(z.read(root + "embedded.mobileprovision") == profile)
         resources = z.read(root + "_CodeSignature/CodeResources")
-        verify_code(z.read(root + exe), cert, info, resources)
+        with z.open(root + exe) as src, TemporaryFile(dir=path.parent) as tmp:
+            copyfileobj(src, tmp)
+            tmp.flush()
+            with mmap(tmp.fileno(), 0, access=ACCESS_READ) as code:
+                verify_code(code, cert, info, resources)
         manifest = plistlib.loads(resources)["files2"]
         present = set(names)
         for rel, item in manifest.items():
@@ -136,7 +143,6 @@ def verify_ipa(path, cert, profile):
                 "embedded.mobileprovision",
             ):
                 continue
-            require(
-                rel in manifest
-                and manifest[rel].get("hash2") == sha256(z.read(n)).digest()
-            )
+            with z.open(n) as stream:
+                digest = file_digest(stream, "sha256").digest()
+            require(rel in manifest and manifest[rel].get("hash2") == digest)

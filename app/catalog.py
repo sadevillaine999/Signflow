@@ -9,6 +9,7 @@ from sqlalchemy import URL, create_engine, text
 
 from .database import migrate
 from .ipa import read_ipa
+from .limits import check_ipa_size, check_space
 
 
 class Catalog:
@@ -31,8 +32,7 @@ class Catalog:
     def add(self, source):
         dest = self.folder / f"{uuid4().hex}.ipa"
         try:
-            if source.stat().st_size > 512 * 1024**2:
-                raise ValueError("Размер IPA превышает 512 МиБ.")
+            check_space(self.folder, check_ipa_size(source))
             shutil.copyfile(source, dest)
             fields = asdict(read_ipa(dest))
             with dest.open("rb") as stream:
@@ -64,6 +64,7 @@ class Catalog:
         if dest.resolve().is_relative_to(self.folder.resolve()):
             raise ValueError("Выберите папку вне каталога приложения.")
         src = self.folder / row.file_name
+        check_space(dest.parent, src.stat().st_size)
         with NamedTemporaryFile(dir=dest.parent, delete=False) as out:
             temp = Path(out.name)
         try:

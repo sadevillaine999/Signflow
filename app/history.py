@@ -7,6 +7,7 @@ from asn1crypto.cms import ContentInfo
 from sqlalchemy import text
 
 from .ipa import read_ipa
+from .limits import check_ipa_size
 
 
 def expiration(source):
@@ -42,8 +43,7 @@ def fingerprint(udid):
 
 
 def archive(catalog, source, expected=None):
-    if source.stat().st_size > 512 * 1024**2:
-        raise ValueError("Размер IPA превышает 512 МиБ.")
+    check_ipa_size(source)
     with source.open("rb") as f:
         digest = file_digest(f, "sha256").hexdigest()
     if expected and expected != digest:

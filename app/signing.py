@@ -14,6 +14,7 @@ from cryptography.hazmat.primitives import serialization as ser
 from cryptography.hazmat.primitives.serialization import pkcs12
 from sqlalchemy import text
 
+from .limits import MAX_PAYLOAD_BYTES, check_space
 from .preflight import check
 from .verify import cms_data, require, verify_ipa
 
@@ -80,13 +81,14 @@ def remove(engine, asset):
 def unpack(source, folder, *, allow_nested=False):
     with ZipFile(source) as z:
         seen = set()
+        entries = []
         total = 0
         for item in z.infolist():
             parts = item.filename.rstrip("/").split("/")
             if parts[0] != "Payload":
                 continue
             total += item.file_size
-            if total > 2**31 or len(seen) >= 50000:
+            if total > MAX_PAYLOAD_BYTES or len(seen) >= 50000:
                 raise ValueError("Слишком большой архив.")
             for part in parts:
                 if (
@@ -106,6 +108,10 @@ def unpack(source, folder, *, allow_nested=False):
             name = item.filename.casefold()
             require(name not in seen and (item.external_attr >> 28) != 10)
             seen.add(name)
+            entries.append(item)
+        folder.mkdir(parents=True, exist_ok=True)
+        check_space(folder, total)
+        for item in entries:
             z.extract(item, folder)
     apps = list((folder / "Payload").iterdir())
     require(len(apps) == 1 and apps[0].suffix == ".app")
@@ -206,6 +212,7 @@ def sign(engine, directory, build_id, cid, pid, password):
         with result.open("rb") as f:
             digest = file_digest(f, "sha256").hexdigest()
         try:
+            check_space(output.parent, result.stat().st_size)
             shutil.copyfile(result, output)
             with engine.begin() as conn:
                 conn.execute(
