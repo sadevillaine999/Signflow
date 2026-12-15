@@ -8,7 +8,7 @@ from zipfile import ZipFile
 from sqlalchemy import text
 from tkinterdnd2 import DND_FILES
 
-from . import history, usb, vault
+from . import certificates, history, usb, vault
 from .apple import Session
 from .catalog import Catalog
 from .desktop import Window
@@ -126,6 +126,11 @@ class Installer:
         )
         self.account.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(16, 0))
         self.connection.grid(row=2, column=0, columnspan=2, sticky="w", pady=16)
+        self.cert_check = ttk.Button(
+            body, text="Сертификаты", command=self.check_certificates
+        )
+        self.cert_check.grid(row=2, column=1, sticky="e")
+        self.cert_check.grid_remove()
         self.choose = ttk.Button(
             body,
             text="Перетащите IPA сюда или выберите файл…",
@@ -225,6 +230,7 @@ class Installer:
             self.session = None
         self.passwords.clear()
         self.account.configure(text="Войти с Apple ID")
+        self.cert_check.grid_remove()
         if forget:
             try:
                 self.auth_file.unlink(missing_ok=True)
@@ -339,6 +345,39 @@ class Installer:
 
         send(request)
 
+    def check_certificates(self, action="list", value=None):
+        if self.busy or not self.session:
+            return
+        self.busy = True
+        self.update()
+        self.status.configure(text="Проверяем сертификаты команды…")
+
+        def work():
+            if action == "revoke":
+                self.session.revoke_certificate(value)
+            elif action == "clear":
+                self.session.clear_pending(value)
+            else:
+                return self.session.certificates()
+
+        def finish(job):
+            self.busy = False
+            if job.exception():
+                if not self.session.team:
+                    self.logout()
+                message = str(job.exception())
+            elif action == "revoke":
+                message = "Сертификат отозван. Можно повторить установку."
+            elif action == "clear":
+                message = "Ожидание сброшено. Новый запрос пока не отправлен."
+            else:
+                certificates.show(self.root, job.result(), self.check_certificates)
+                message = ""
+            self.status.configure(text=message)
+            self.update()
+
+        self.async_call(work, finish)
+
     def advanced(self):
         if self.settings and self.settings.winfo_exists():
             self.settings.lift()
@@ -362,6 +401,10 @@ class Installer:
         self.update()
 
     def update(self):
+        if self.session and self.session.team:
+            self.cert_check.grid()
+        else:
+            self.cert_check.grid_remove()
         self.renew.configure(
             state="normal"
             if self.log.selection() and self.phone and not self.busy
@@ -370,7 +413,7 @@ class Installer:
         self.action.configure(
             state="normal" if self.path and self.phone and not self.busy else "disabled"
         )
-        for b in (self.choose, self.options, self.account):
+        for b in (self.choose, self.options, self.account, self.cert_check):
             b.configure(state="disabled" if self.busy else "normal")
 
     def async_call(self, work, done):
@@ -402,6 +445,8 @@ class Installer:
             self.async_call(self.probe, result)
 
     def start(self, row=None):
+        if self.busy:
+            return
         source = self.catalog.folder / row.file_name if row else self.path
         expected = row.sha256 if row else None
         udid = self.phone["Udid"]

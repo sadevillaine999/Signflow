@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -22,6 +23,38 @@ def executable():
         / "debug"
         / "ipa-account.exe"
     )
+
+
+def failure_message(event, signed_in):
+    if event["event"] == "closed":
+        return "Неожиданно завершился компонент подписи. Войдите снова."
+    message = "Не удалось войти. Проверьте сеть и данные Apple ID."
+    if signed_in:
+        message = {
+            "certificate_limit": "Apple сообщила о лимите сертификатов. Откройте «Сертификаты» и проверьте список.",
+            "changed": "Список изменился. Откройте «Сертификаты» ещё раз.",
+            "revocation": "Отзыв не подтверждён. Проверьте список сертификатов.",
+            "lookup": "Не удалось проверить сертификаты Apple. Запрос на выпуск не отправлен.",
+            "pending": "Выпуск сертификата пока не подтверждён. Повторите проверку позже. Новый запрос заблокирован.",
+            "submission": "Не удалось подтвердить выпуск сертификата. Проверьте список сертификатов.",
+            "busy": "Подпись занята. Проверьте другие окна Signflow.",
+            "certificate": "Не удалось получить сертификат разработчика.",
+            "usb": "Нет связи с iPhone. Разблокируйте его и проверьте USB.",
+            "profile": "Не удалось получить профиль установки от Apple.",
+            "bundle": "Не удалось подготовить содержимое IPA для подписи.",
+            "sign": "Ошибка подписи приложения. Передача на iPhone не началась.",
+            "device": "Сбой при передаче или установке на iPhone.",
+            "prepare": "Сбой при подготовке устройства или приложения к установке.",
+        }.get(
+            event.get("reason"),
+            "Не удалось установить приложение. Компонент подписи не сообщил причину.",
+        )
+    code = event.get("code")
+    if type(code) is int or (
+        isinstance(code, str) and re.fullmatch(r"0xe8[0-9a-f]{6}", code)
+    ):
+        message += f" Код ошибки {code}."
+    return message
 
 
 class Session:
@@ -57,17 +90,40 @@ class Session:
         except Empty as exc:
             self.close()
             raise ValueError("Истекло время ожидания ответа Apple.") from exc
+        if event["event"] == "install_failed":
+            raise ValueError(failure_message(event, bool(self.team)))
         if event["event"] in ("closed", "error"):
             signed_in = bool(self.team)
             self.close()
-            raise ValueError(
-                "Не удалось войти. Проверьте сеть, данные аккаунта и доступ к Apple Developer."
-                if not signed_in
-                else "Не удалось подписать или установить приложение. Проверьте подключение и лимиты команды."
-            )
+            raise ValueError(failure_message(event, signed_in))
         if event["event"] == "ready":
             self.team = event["team"]
         return event
+
+    def certificates(self):
+        if not self.team:
+            raise ValueError("Сначала войдите в Apple ID.")
+        event = self.exchange({"action": "certificates"})
+        if event.get("event") != "certificates":
+            raise ValueError("Не удалось проверить сертификаты.")
+        return event
+
+    def clear_pending(self, pending):
+        event = self.exchange({"action": "clear_pending", "pending": pending})
+        if event["event"] != "cleared":
+            raise ValueError("Не удалось сбросить ожидание выпуска.")
+
+    def revoke_certificate(self, serial):
+        event = self.exchange(
+            {
+                "action": "revoke_certificate",
+                "serial": serial,
+                "team": self.team,
+                "confirmed": True,
+            }
+        )
+        if event["event"] != "revoked":
+            raise ValueError("Отзыв не подтверждён. Проверьте список сертификатов.")
 
     def install(self, path, udid):
         if not self.team:
