@@ -64,7 +64,14 @@ def archive(catalog, source, expected=None):
     with path.open("rb") as f:
         if file_digest(f, "sha256").hexdigest() != digest:
             raise ValueError("Файл изменился. Выберите его заново.")
-    return bid, path, read_ipa(path)
+    meta = read_ipa(path)
+    if expected is None and source.resolve() != path.resolve():
+        with catalog.engine.begin() as conn:
+            conn.execute(
+                text("UPDATE ipa_files SET source_name=:n WHERE id=:i AND source_name IS NULL"),
+                {"n": source.name, "i": bid},
+            )
+    return bid, path, meta
 
 
 def record(catalog, bid, udid, team, expires):
@@ -80,7 +87,8 @@ def record(catalog, bid, udid, team, expires):
 def entries(catalog):
     with catalog.engine.connect() as conn:
         return conn.execute(
-            text("""SELECT i.*,b.name,b.version,b.build,b.file_name,b.sha256,b.bundle_id
+            text("""SELECT i.*,b.name,b.version,b.build,b.file_name,b.sha256,b.bundle_id,
+            b.source_name,b.size
         FROM installations i JOIN ipa_files b ON i.build_id=b.id ORDER BY i.id DESC""")
         ).all()
 

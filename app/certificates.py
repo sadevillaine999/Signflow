@@ -1,95 +1,109 @@
+"""Display and explicitly confirm changes to real Apple development certificates."""
+
 from datetime import datetime
-from tkinter import Toplevel, messagebox, ttk
+
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QDialog, QHBoxLayout, QLabel, QMessageBox, QTableWidget, QTableWidgetItem, QVBoxLayout, QHeaderView, QAbstractItemView
+
+from .ui.widgets import LIGHT, FlowButton, label
 
 
 def date(seconds):
+    if not seconds:
+        return "Не указано"
     return datetime.fromtimestamp(seconds).strftime("%d.%m.%Y")
 
 
-def show(parent, data, change):
-    window = Toplevel(parent)
-    window.title("Сертификаты разработки")
-    window.transient(parent)
-    window.grab_set()
-    body = ttk.Frame(window, padding=18)
-    body.pack(fill="both", expand=True)
-    if data["matched"]:
-        detail = "Есть сертификат с подходящим ключом."
-    elif data["key"]:
-        detail = "Ни один действующий сертификат не подходит к сохранённому ключу."
-    else:
-        detail = "Ключ для этого аккаунта на компьютере не найден."
-    ttk.Label(body, text=detail, wraplength=520).pack(anchor="w")
-    table = ttk.Treeview(
-        body,
-        columns=("machine", "issued", "expires", "serial"),
-        show="headings",
-        height=5,
-        selectmode="browse",
-    )
-    for name, title, width in (
-        ("machine", "Компьютер", 180),
-        ("issued", "Действует с", 110),
-        ("expires", "Действует до", 110),
-        ("serial", "Номер", 100),
-    ):
-        table.heading(name, text=title)
-        table.column(name, width=width)
-    for i, item in enumerate(data["items"]):
-        table.insert(
-            "",
-            "end",
-            iid=str(i),
-            values=(
-                item["machine"] or "Не указан",
-                date(item["issued"]),
-                date(item["expires"]),
-                (item["serial"] or "")[-8:],
-            ),
+def confirm(parent, title, description):
+    box = QMessageBox(QMessageBox.Icon.Warning, title, description, QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, parent)
+    box.setTextFormat(Qt.TextFormat.PlainText)
+    box.setDefaultButton(QMessageBox.StandardButton.No)
+    return box.exec() == QMessageBox.StandardButton.Yes
+
+
+class Certificates(QDialog):
+    def __init__(self, parent, data, change):
+        super().__init__(parent)
+        self.setObjectName("certificatesWindow")
+        self.setWindowTitle("Signflow · Сертификаты разработки")
+        self.setStyleSheet(LIGHT)
+        self.resize(645, 375)
+        self.setModal(True)
+        self.data, self.change = data, change
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(23, 21, 23, 20)
+        layout.setSpacing(12)
+        layout.addWidget(label("Сертификаты разработки", "detailTitle", wrap=True))
+        if data["matched"]:
+            detail = "Есть сертификат с подходящим ключом."
+        elif data["key"]:
+            detail = "Ни один действующий сертификат не подходит к сохранённому ключу."
+        else:
+            detail = "Ключ для этого аккаунта на компьютере не найден."
+        layout.addWidget(label(detail, "muted", wrap=True))
+        self.table = QTableWidget(len(data["items"]), 4, self)
+        self.table.setHorizontalHeaderLabels(("Компьютер", "Действует с", "Действует до", "Номер"))
+        self.table.verticalHeader().hide()
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setAccessibleName("Сертификаты команды Apple")
+        self.table.setAlternatingRowColors(True)
+        for row, item in enumerate(data["items"]):
+            fields = (
+                item["machine"] or "Не указан", date(item["issued"]),
+                date(item["expires"]), (item["serial"] or "")[-8:],
+            )
+            for col, field in enumerate(fields):
+                self.table.setItem(row, col, QTableWidgetItem(field))
+        layout.addWidget(self.table, 1)
+        actions = QHBoxLayout()
+        self.revoke = FlowButton("Отозвать выбранный", self)
+        self.revoke.setMinimumWidth(178)
+        self.revoke.setEnabled(False)
+        self.revoke.clicked.connect(self._revoke)
+        self.table.itemSelectionChanged.connect(
+            lambda: self.revoke.setEnabled(bool(self.selection() and self.selection()["serial"]))
         )
-    table.pack(fill="both", expand=True, pady=14)
+        actions.addWidget(self.revoke)
+        if data["pending"] and not data["matched"]:
+            reset = FlowButton("Сбросить ожидание", self)
+            reset.setMinimumWidth(167)
+            reset.clicked.connect(self._clear)
+            actions.addWidget(reset)
+        actions.addStretch(1)
+        close = FlowButton("Закрыть", self)
+        close.clicked.connect(self.reject)
+        actions.addWidget(close)
+        layout.addLayout(actions)
 
-    def selected():
-        rows = table.selection()
-        return data["items"][int(rows[0])] if rows else None
+    def selection(self):
+        row = self.table.currentRow()
+        return self.data["items"][row] if self.table.selectedItems() and row >= 0 else None
 
-    def revoke():
-        item = selected()
+    def _revoke(self):
+        item = self.selection()
         if not item or not item["serial"]:
             return
-        if messagebox.askyesno(
-            "Отозвать сертификат?",
-            f"Сертификат {item['serial']} от {date(item['issued'])}.\n\n"
-            "Отзыв необратим. Приложения, подписанные этим сертификатом, могут перестать работать на всех устройствах команды. Отозвать его?",
-            parent=window,
-            default="no",
-            icon="warning",
-        ):
-            window.destroy()
-            change("revoke", item["serial"])
+        if confirm(self, "Signflow · Отозвать сертификат?", (
+                f"Сертификат {item['serial']} от {date(item['issued'])}.\n\n"
+                "Отзыв необратим. Приложения с этой подписью могут перестать работать на всех устройствах команды."
+        )):
+            self.accept()
+            self.change("revoke", item["serial"])
 
-    def clear():
-        if messagebox.askyesno(
-            "Сбросить ожидание?",
-            "Apple пока не вернула подходящий сертификат. Если прошлый запрос ещё обрабатывается, следующая установка может занять дополнительное место. Разрешить новый запрос при следующей установке?",
-            parent=window,
-            default="no",
-            icon="warning",
-        ):
-            window.destroy()
-            change("clear", data["pending"])
+    def _clear(self):
+        if confirm(self, "Signflow · Сбросить ожидание?", (
+                "Apple ещё не подтвердила выпуск. Если запрос обрабатывается, "
+                "повторная установка может занять дополнительное место для сертификата. "
+                "Разрешить новый запрос при следующей установке?"
+        )):
+            self.accept()
+            self.change("clear", self.data["pending"])
 
-    def update_selection(_):
-        item = selected()
-        button.configure(state="normal" if item and item["serial"] else "disabled")
 
-    button = ttk.Button(
-        body, text="Отозвать выбранный", command=revoke, state="disabled"
-    )
-    button.pack(side="left")
-    table.bind("<<TreeviewSelect>>", update_selection)
-    if data["pending"] and not data["matched"]:
-        ttk.Button(body, text="Сбросить ожидание", command=clear).pack(
-            side="left", padx=8
-        )
-    ttk.Button(body, text="Закрыть", command=window.destroy).pack(side="right")
+def show(parent, data, change):
+    window = Certificates(parent, data, change)
+    window.open()
+    return window

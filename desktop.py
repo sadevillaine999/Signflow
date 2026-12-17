@@ -1,18 +1,103 @@
+"""Signflow desktop launch; no browser, server, or web runtime is required."""
+
+import ctypes
+import json
 import os
+import sys
 from pathlib import Path
-from tkinter import messagebox
+from tempfile import TemporaryDirectory
 
-from tkinterdnd2 import TkinterDnD
+from PySide6 import __version__ as pyside_version
+from PySide6.QtCore import QTimer, qVersion
+from PySide6.QtGui import QFont, QFontDatabase, QIcon
+from PySide6.QtWidgets import QApplication, QMessageBox
 
-from app.quick import Installer
+from app import apple, usb
+from app.ui.main_window import MainWindow
+
+
+def image_path():
+    root = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+    return root / "assets" / "Signflow.ico"
+
+
+def make_app(args):
+    if os.name == "nt":
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Signflow.Desktop")
+    app = QApplication(args)
+    app.setApplicationName("Signflow")
+    app.setApplicationDisplayName("Signflow")
+    app.setStyle("Fusion")
+    if os.name == "nt" and app.platformName() == "offscreen":
+        fonts = Path(os.environ["WINDIR"]) / "Fonts"
+        for name in ("segoeui.ttf", "seguisb.ttf", "segoeuib.ttf", "arial.ttf", "arialbd.ttf", "georgia.ttf", "georgiai.ttf"):
+            candidate = fonts / name
+            if candidate.is_file():
+                QFontDatabase.addApplicationFont(str(candidate))
+    app.setFont(QFont("Segoe UI", 10))
+    app.setWindowIcon(QIcon(str(image_path())))
+    return app
+
+
+def self_check(output: Path):
+    """Cold, offline check of the actual bundle; writes only an explicit new report."""
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"
+    app = make_app(["Signflow"])
+    with TemporaryDirectory(prefix="SignflowSelfCheck-") as folder:
+        window = MainWindow(Path(folder), monitor_device=False, restore_saved=False)
+
+        def finish():
+            try:
+                # The check reads no user's catalog, token, or credentials.
+                icon = sorted(s.width() for s in app.windowIcon().availableSizes())
+                helper = apple.executable().is_file()
+                usb.tool()  # Existing hash guard; does not launch a USB process.
+                if sorted(set(icon)) != [16, 24, 32, 48, 64, 128, 256] or not helper:
+                    raise RuntimeError("Bundled resources did not match the release.")
+                window._history()
+                app.processEvents()
+                capture = window.library.grab()
+                if capture.isNull() or window.library.stack.currentWidget() is not window.library.empty:
+                    raise RuntimeError("The native empty library didn't paint.")
+                window.library.accept()
+                report = {
+                    "native": True, "application": app.applicationName(),
+                    "title": window.windowTitle(), "qt": qVersion(), "pyside": pyside_version,
+                    "icons": icon, "helpers_present": helper, "catalog_migrated": window.catalog_loaded,
+                    "profile": "temporary", "usb_checked": False, "apple_login_checked": False,
+                    "library_state": "empty", "render_size": [capture.width(), capture.height()],
+                }
+                with output.open("x", encoding="utf-8") as file:
+                    json.dump(report, file, ensure_ascii=False, indent=2)
+            except Exception:
+                window.jobs.close()
+                app.exit(1)
+                return
+            QTimer.singleShot(50, window.close)
+
+        window.ready.connect(lambda: QTimer.singleShot(100, finish))
+        QTimer.singleShot(10000, lambda: app.exit(2))
+        window.show()
+        result = app.exec()
+        if result:
+            window.jobs.close()
+        return result
+
+
+def main(args=None):
+    args = list(sys.argv[1:] if args is None else args)
+    if len(args) == 2 and args[0] == "--self-check":
+        return self_check(Path(args[1]).resolve())
+    app = make_app([sys.argv[0], *args])
+    try:
+        # Keep the existing DPAPI/catalog location and Rust keyring identifiers.
+        window = MainWindow(Path(os.environ["LOCALAPPDATA"]) / "IPA Desk")
+    except Exception:
+        QMessageBox.critical(None, "Signflow", "Не удалось запустить Signflow. Проверьте доступ к каталогу приложения.")
+        return 1
+    window.show()
+    return app.exec()
+
 
 if __name__ == "__main__":
-    root = TkinterDnD.Tk()
-    root.withdraw()
-    try:
-        Installer(root, Path(os.environ["LOCALAPPDATA"]) / "IPA Desk")
-        root.deiconify()
-        root.mainloop()
-    except Exception as exc:
-        messagebox.showerror("IPA Desk", str(exc), parent=root)
-        raise
+    sys.exit(main())

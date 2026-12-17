@@ -88,7 +88,7 @@ async fn run() -> Result<(), Report> {
     drop(account);
     let mut loader=SideloaderBuilder::<MaxCertsCallbackBox,ExtensionsBehaviorCallbackBox>::new(dev,email)
         .storage(Box::new(KeyringStorage::new("IPA Desk Signing".into())))
-        .machine_name("IPA Desk".into())
+        .machine_name("Signflow".into())
         .delete_app_after_install(false)
         .team_selection(TeamSelection::PromptOnce(|teams|{
             emit(json!({"event":"teams","items":teams.iter().map(|t|json!({"id":t.team_id,"name":t.name})).collect::<Vec<_>>()}));
@@ -137,7 +137,7 @@ async fn run() -> Result<(), Report> {
             .find(|d| d.udid == udid)
             .ok_or_report()
             .context("USB disconnected")?;
-        let provider = dev.to_provider(UsbmuxdAddr::from_env_var()?, "IPA Desk");
+        let provider = dev.to_provider(UsbmuxdAddr::from_env_var()?, "Signflow");
         if let Err(err) = loader
             .install_app(&provider, path.into(), false, Some(|_: f32| async {}))
             .await

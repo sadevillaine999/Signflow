@@ -39,12 +39,13 @@ class Catalog:
                 fields.update(
                     sha256=file_digest(stream, "sha256").hexdigest(),
                     file_name=dest.name,
+                    source_name=source.name,
                     size=dest.stat().st_size,
                 )
             with self.engine.begin() as conn:
                 return conn.scalar(
-                    text("""INSERT INTO ipa_files(name,bundle_id,version,build,file_name,size,sha256)
-                VALUES (:name,:bundle_id,:version,:build,:file_name,:size,:sha256) RETURNING id"""),
+                    text("""INSERT INTO ipa_files(name,bundle_id,version,build,file_name,source_name,size,sha256)
+                VALUES (:name,:bundle_id,:version,:build,:file_name,:source_name,:size,:sha256) RETURNING id"""),
                     fields,
                 )
         except Exception:
