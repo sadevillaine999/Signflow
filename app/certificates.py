@@ -7,96 +7,86 @@ from time import time
 import unicodedata
 
 from PySide6.QtCore import QPointF, QRect, QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontDatabase, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontDatabase, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QBoxLayout, QFrame, QHBoxLayout, QHeaderView, QLabel,
-    QMessageBox, QPushButton, QScrollArea, QSizePolicy, QStyle,
+    QAbstractItemView, QBoxLayout, QFrame, QHBoxLayout, QHeaderView,
+    QMessageBox, QPushButton, QScrollArea, QStyle,
     QStyledItemDelegate, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from .ui.widgets import image, label
+from .ui.widgets import FlowButton, label
 
 
-NAVY = "#0b1b2c"
-INK = "#eff5fc"
-MUTED = "#b4c5d6"
-RULE = "#334b64"
-FOCUS = "#9dd2ff"
+# Paper, type and row tints are taken from the embedded History sheet.
+INK = "#172e45"
+MUTED = "#53687e"
+RULE = "#dfe7ef"
+FOCUS = "#3b75ae"
 STATUS = {
-    "Действует": ("#214344", "#b8ebd9"),
-    "Истёк": ("#513b39", "#ffddd0"),
-    "Ещё не действует": ("#3f3d37", "#f7e4b7"),
-    "Не указан": ("#293e52", "#d0deea"),
+    "Действует": ("#eaf5ee", "#25624f"),
+    "Истёк": ("#f9ecea", "#8d413e"),
+    "Ещё не действует": ("#faf2e2", "#78521d"),
+    "Не указан": ("#eef2f6", "#506478"),
 }
 
 STYLE = """
-QWidget#certificatePage { background: #0b1b2c; color: #eff5fc; }
-QWidget#certificatePage QScrollArea#certificateScroll,
-QWidget#certificateBody { background: #0b1b2c; border: 0; }
-QWidget#certificatePage QLabel { background: transparent; color: #eff5fc; font-size: 13px; }
-QWidget#certificatePage QLabel#certEyebrow { color: #9dc8f6; font-size: 11px; font-weight: 700; }
-QWidget#certificatePage QLabel#certPageTitle { font-size: 34px; font-weight: 650; }
-QWidget#certificatePage QLabel#certPanelTitle { font-size: 17px; font-weight: 650; }
-QWidget#certificatePage QLabel#certMinorTitle { font-size: 14px; font-weight: 650; }
-QWidget#certificatePage QLabel#certDetail { color: #b4c5d6; }
-QWidget#certificatePage QLabel#certFootnote { color: #b4c5d6; font-size: 12px; }
-QWidget#certificatePage QLabel#certNotice { color: #b8ebd9; }
-QWidget#certificatePage QLabel#certCount {
-    background: #243f5b; border: 1px solid #3b526c; border-radius: 10px;
-    color: #dcecff; padding: 3px 8px; font-size: 11px; font-weight: 650;
+QWidget#certificateSheet { color: #17283d; background: #f6f7fa; border-radius: 20px; }
+QWidget#certificateBody { color: #17283d; background: #f6f7fa; }
+QWidget#certificateSheet QScrollArea { border: none; background: transparent; }
+QWidget#certificateSheet QLabel { color: #23384c; font-size: 13px; background: transparent; }
+QWidget#certificateSheet QLabel#certPageTitle { color: #182b3f; font-size: 30px; font-weight: 600; }
+QWidget#certificateSheet QLabel#certPanelTitle { color: #1b3148; font-size: 16px; font-weight: 600; }
+QWidget#certificateSheet QLabel#certMinorTitle { color: #344f67; font-size: 15px; font-weight: 600; }
+QWidget#certificateSheet QLabel#certDetail,
+QWidget#certificateSheet QLabel#certFootnote { color: #53687e; font-size: 12px; }
+QWidget#certificateSheet QLabel#certNotice { color: #25624f; }
+QWidget#certificateSheet QLabel#certCount {
+    background: #edf3fa; border: 1px solid #dfe7ef; border-radius: 10px;
+    color: #40586e; padding: 3px 8px; font-size: 11px; font-weight: 600;
 }
-QFrame#certificateSummary {
-    background: #162c44; border: 1px solid #3b526c; border-radius: 15px;
+QFrame#certificateSummary, QFrame#certificateLedger {
+    background: #ffffff; border: 1px solid #dfe7ef; border-radius: 17px;
 }
-QFrame#certificateSummary[mode="success"] { border-color: #3d6970; }
-QFrame#certificateSummary[mode="error"] { border-color: #915e56; }
 QFrame#certificateSummary QLabel#certSeal {
-    background: #253f5a; border: 1px solid #4d6985; border-radius: 12px;
-    color: #c3e1ff; font-size: 18px; font-weight: 650;
+    background: #edf4fb; border: 1px solid #d5e4f2; border-radius: 11px;
 }
 QFrame#certificateSummary[mode="success"] QLabel#certSeal {
-    background: #234449; border-color: #487678; color: #c5f6df;
+    background: #eaf5ee; border-color: #cee7d7;
 }
 QFrame#certificateSummary[mode="error"] QLabel#certSeal {
-    background: #543a3b; border-color: #915e56; color: #ffddd5;
-}
-QFrame#certificateLedger {
-    background: #12263b; border: 1px solid #334b64; border-radius: 15px;
+    background: #f9ecea; border-color: #ebd1cd;
 }
 QFrame#certificateConfirm {
-    background: #312833; border: 1px solid #855b62; border-radius: 12px;
+    background: #fff8f7; border: 1px solid #e3c2bf; border-radius: 17px;
 }
-QFrame#certificateConfirm QLabel#certMinorTitle { color: #ffe4e3; }
-QWidget#certificatePage QPushButton {
-    background: #192f47; border: 1px solid #4a637c; border-radius: 9px;
-    color: #eff5fc; padding: 5px 13px; font-size: 13px; font-weight: 600;
+QFrame#certificateConfirm QLabel#certMinorTitle { color: #7e3735; }
+QWidget#certificateSheet QPushButton[destructive="true"] {
+    background: #fff8f7; color: #842e38; border: 1px solid #c9888f;
+    border-radius: 12px; padding: 5px 13px; font-size: 13px; font-weight: 600;
 }
-QWidget#certificatePage QPushButton:hover { background: #294b68; }
-QWidget#certificatePage QPushButton:pressed { background: #213e59; }
-QWidget#certificatePage QPushButton[destructive="true"] {
-    background: #583841; border-color: #ab747c; color: #ffe4e3;
+QWidget#certificateSheet QPushButton[destructive="true"]:hover { background: #f9e9ea; }
+QWidget#certificateSheet QPushButton[destructive="true"]:pressed { background: #f2d9dc; }
+QWidget#certificateSheet QPushButton[destructive="true"]:focus {
+    border: 2px solid #3b75ae; padding: 4px 12px;
 }
-QWidget#certificatePage QPushButton[destructive="true"]:hover { background: #704751; }
-QWidget#certificatePage QPushButton[destructive="true"]:pressed { background: #4a3039; }
-QWidget#certificatePage QPushButton:focus { border: 2px solid #9dd2ff; padding: 4px 12px; }
-QWidget#certificatePage QPushButton:disabled {
-    color: #93a6b8; background: #233344; border-color: #405167;
+QWidget#certificateSheet QPushButton[destructive="true"]:disabled {
+    color: #647589; background: #f6f7fa; border-color: #dfe7ef;
 }
-QWidget#certificatePage QTableWidget#certificateRows {
-    background: #12263b; color: #eff5fc; border: 0; outline: 0;
+QWidget#certificateSheet QTableWidget#certificateRows {
+    background: #ffffff; color: #24394f; border: 0; outline: 0;
 }
-QWidget#certificatePage QScrollBar:vertical {
-    background: #12263b; border: 0; width: 12px; margin: 0;
+QWidget#certificateSheet QScrollBar:vertical {
+    width: 10px; margin: 4px 2px; background: transparent;
 }
-QWidget#certificatePage QScrollBar::handle:vertical {
-    background: #62809f; border: 2px solid #12263b; border-radius: 6px; min-height: 28px;
+QWidget#certificateSheet QScrollBar::handle:vertical {
+    min-height: 28px; border-radius: 3px; background: #b7c8da;
 }
-QWidget#certificatePage QScrollArea#certificateScroll > QScrollBar:vertical { background: #0b1b2c; }
-QWidget#certificatePage QScrollBar::handle:vertical:disabled { background: transparent; border: 0; }
-QWidget#certificatePage QScrollBar::add-line:vertical,
-QWidget#certificatePage QScrollBar::sub-line:vertical { height: 0; }
+QWidget#certificateSheet QScrollBar::handle:vertical:hover { background: #809bb5; }
+QWidget#certificateSheet QScrollBar::add-line:vertical,
+QWidget#certificateSheet QScrollBar::sub-line:vertical { height: 0; }
+QWidget#certificateSheet QScrollBar::sub-page:vertical,
+QWidget#certificateSheet QScrollBar::add-page:vertical { background: transparent; }
 """
-
 
 def date(seconds):
     try:
@@ -123,7 +113,7 @@ def _seal_icon(mode):
     pixmap.fill(Qt.GlobalColor.transparent)
     with QPainter(pixmap) as painter:
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        tone = {"success": "#c5f6df", "error": "#ffddd5"}.get(mode, "#c3e1ff")
+        tone = {"success": "#25624f", "error": "#8d413e"}.get(mode, "#466c93")
         pen = QPen(QColor(tone), 1.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
         painter.setPen(pen)
         if mode == "success":
@@ -208,7 +198,7 @@ class _LedgerDelegate(QStyledItemDelegate):
         current = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = self.table.hover_row == index.row()
         focused = self.table.currentRow() == index.row() and self.table.hasFocus()
-        base = "#254463" if current else "#1a314a" if hovered else "#12263b"
+        base = "#d7e8f8" if current else "#f5f8fc" if hovered else "#ffffff"
         painter.fillRect(rect, QColor(base))
         painter.setPen(QColor(RULE))
         painter.drawLine(rect.bottomLeft(), rect.bottomRight())
@@ -221,7 +211,7 @@ class _LedgerDelegate(QStyledItemDelegate):
                 painter.drawLine(x, rect.top() + 1, x, rect.bottom() - 1)
         text = str(index.data(Qt.ItemDataRole.DisplayRole) or "")
         font = QFont(option.font)
-        font.setPixelSize(13 if col == 0 else 12)
+        font.setPixelSize(14 if col == 0 else 12)
         align = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
         inset = rect.adjusted(12, 0, -9, 0)
         if col == 1:
@@ -272,7 +262,7 @@ class _LedgerHeader(QHeaderView):
     def paintSection(self, painter, rect, logical_index):
         painter.save()
         painter.setClipRect(rect)
-        painter.fillRect(rect, QColor("#182d43"))
+        painter.fillRect(rect, QColor("#eaf0f6"))
         painter.setPen(QColor(RULE))
         painter.drawLine(rect.bottomLeft(), rect.bottomRight())
         model_text = self.model().headerData(logical_index, self.orientation(), Qt.ItemDataRole.DisplayRole)
@@ -377,9 +367,7 @@ class CertificatePage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("certificatePage")
-        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self.setAccessibleName("Сертификаты разработки")
-        self.setStyleSheet(STYLE)
         self._items = ()
         self._identities = Counter()
         self._serials = Counter()
@@ -392,51 +380,48 @@ class CertificatePage(QWidget):
         self._confirmation_scroll.setSingleShot(True)
         self._confirmation_scroll.timeout.connect(self._bring_confirmation_into_view)
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(0, 0, 0, 0)
-        self.scroll = QScrollArea(self)
+        # Same centered embedded sheet bounds, gutters and close affordance as History.
+        self.sheet = QWidget(self)
+        self.sheet.setObjectName("certificateSheet")
+        self.sheet.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.sheet.setStyleSheet(STYLE)
+        outer = QVBoxLayout(self.sheet)
+        # All children are inset beyond the radius, so the transparent corners stay clear.
+        outer.setContentsMargins(25, 23, 25, 20)
+        outer.setSpacing(12)
+
+        self.scroll = QScrollArea(self.sheet)
         self.scroll.setObjectName("certificateScroll")
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        outer.addWidget(self.scroll)
-        body = QWidget()
-        body.setObjectName("certificateBody")
-        body.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
-        layout = QHBoxLayout(body)
-        layout.setContentsMargins(21, 17, 21, 20)
-        layout.addStretch(1)
-        self.content = QWidget(body)
-        self.content.setMaximumWidth(1056)
-        self.content.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        layout.addWidget(self.content, 100)
-        layout.addStretch(1)
-        self.scroll.setWidget(body)
+        self.content = QWidget()
+        self.content.setObjectName("certificateBody")
+        self.content.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.scroll.setWidget(self.content)
+
+        head = QHBoxLayout()
+        self.heading = label("Сертификаты", "certPageTitle", wrap=True)
+        head.addWidget(self.heading, 1)
+        self.back = FlowButton(parent=self.sheet, style="clear", icon="close")
+        self.back.setAccessibleName("Закрыть сертификаты")
+        self.back.setToolTip("Закрыть")
+        self.back.clicked.connect(self._go_back)
+        head.addWidget(self.back, alignment=Qt.AlignmentFlag.AlignTop)
+        outer.addLayout(head)
+
+        tools = QHBoxLayout()
+        tools.addWidget(label("Сертификаты команды Apple и готовность к подписи на этом ПК.",
+                              "certDetail", wrap=True), 1)
+        self.refresh = self._button("Обновить список", self._ask_list)
+        tools.addWidget(self.refresh, alignment=Qt.AlignmentFlag.AlignVCenter)
+        outer.addLayout(tools)
+        outer.addWidget(self.scroll, 1)
 
         col = QVBoxLayout(self.content)
-        col.setContentsMargins(0, 0, 0, 0)
+        col.setContentsMargins(0, 0, 0, 1)
         col.setSpacing(12)
-        nav = QHBoxLayout()
-        nav.setSpacing(8)
-        self.back = self._button("Назад", self._go_back)
-        self.back.setIcon(QIcon(image("left", 14, INK)))
-        self.refresh = self._button("Обновить список", self._ask_list)
-        nav.addWidget(self.back)
-        nav.addStretch(1)
-        nav.addWidget(self.refresh)
-        col.addLayout(nav)
-
-        heading = QVBoxLayout()
-        heading.setContentsMargins(0, 1, 0, 3)
-        heading.setSpacing(5)
-        heading.addWidget(label("APPLE DEVELOPER", "certEyebrow"))
-        self.heading = label("Сертификаты", "certPageTitle", wrap=True)
-        heading.addWidget(self.heading)
-        heading.addWidget(label("Сертификаты вашей команды Apple и готовность к подписи на этом ПК.",
-                                "certDetail", wrap=True))
-        col.addLayout(heading)
 
         self.summary = QFrame(self.content)
         self.summary.setObjectName("certificateSummary")
@@ -524,10 +509,13 @@ class CertificatePage(QWidget):
                      "Обновите список, чтобы получить данные от Apple.")
 
     def _button(self, title, callback, *, destructive=False):
-        button = QPushButton(title, self.content)
         if destructive:
+            button = QPushButton(title, self.content)
             button.setProperty("destructive", True)
-        button.setMinimumHeight(40)
+        else:
+            button = FlowButton(title, self.content, style="outline")
+            button.setMinimumWidth(button.fontMetrics().horizontalAdvance(title) + 24)
+        button.setMinimumHeight(38)
         button.setAutoDefault(False)
         button.setAutoRepeat(False)
         button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -536,9 +524,11 @@ class CertificatePage(QWidget):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        compact = self.width() < 505
+        width, height = min(850, self.width()), min(790, self.height())
+        self.sheet.setGeometry((self.width() - width) // 2, (self.height() - height) // 2, width, height)
+        compact = width < 505
         self.actions.setDirection(QBoxLayout.Direction.TopToBottom if compact else QBoxLayout.Direction.LeftToRight)
-        confirm_narrow = self.width() < 410
+        confirm_narrow = width < 410
         self.confirm_actions.setDirection(
             QBoxLayout.Direction.TopToBottom if confirm_narrow else QBoxLayout.Direction.LeftToRight)
 

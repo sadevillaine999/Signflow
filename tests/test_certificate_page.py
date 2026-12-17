@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtCore import QItemSelectionModel, Qt
+from PySide6.QtCore import QItemSelectionModel, QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QStackedWidget, QWidget
 
@@ -71,7 +71,7 @@ def test_embedded_inventory_and_input(embedded, qapp):
     assert [page.rows.item(i, 1).text() for i in range(3)] == ["Действует", "Истёк", "Ещё не действует"]
     assert page.rows.item(0, 4).text() == "…1190B7C4"
     header = page.rows.horizontalHeader().viewport().grab().toImage()
-    assert header.pixelColor(2, 8).name() == "#182d43"
+    assert header.pixelColor(2, 8).name() == "#eaf0f6"
     assert not page.revoke.isEnabled()
     page.rows.setFocus()
     QTest.keyClick(page.rows, Qt.Key.Key_Down)
@@ -201,7 +201,8 @@ def test_scroll_geometry_and_loading_empty_error_no_false_success(embedded, qapp
     assert page.rows.horizontalScrollBar().maximum() == 0
     assert page.rows.isColumnHidden(4) == (width < 700)
     assert page.rows.rowHeight(0) == 50
-    assert page.content.width() < page.scroll.viewport().width() <= shell.width()
+    assert page.content.width() == page.scroll.viewport().width() < page.sheet.width() <= shell.width()
+    assert page.sheet.width() == min(850, shell.width())
     for control in (page.back, page.refresh, page.rows):
         assert control.mapTo(page, control.rect().bottomRight()).x() < page.width()
     page.rows.selectRow(0)
@@ -244,6 +245,13 @@ def test_synthetic_offscreen_captures(embedded, qapp):
 
 def test_main_window_jobs_keep_one_page_and_do_not_confuse_refresh_with_revoke(native, qapp, pump):
     window = native()  # isolated temporary catalogue; USB monitoring and saved-session restoration off
+    window.resize(1280, 720)
+
+    def capture(file):
+        output = environ.get("SIGNFLOW_CERTIFICATE_PREVIEWS")
+        if output:
+            qapp.processEvents()
+            assert window.grab().save(str(Path(output) / file))
     session = Mock(team="synthetic-certificate-team")
     session.certificates.side_effect = [
         payload(),
@@ -253,14 +261,32 @@ def test_main_window_jobs_keep_one_page_and_do_not_confuse_refresh_with_revoke(n
     window.service.session = session
     window._render()
     top_before = {widget for widget in qapp.topLevelWidgets() if widget.isVisible()}
+    backdrop = window.grab()
     click(window.cert)
     pump(lambda: window.certificate_page is not None and not window.busy)
     page = window.certificate_page
     assert window.pages.currentWidget() is page and page.window() is window
+    assert page.sheet.width() == 850
+    assert page.sheet.layout().contentsMargins().left() == 25
+    aligned_sheet = page.sheet.geometry()
+    rendered = window.grab()
+    scale = rendered.devicePixelRatio()
+    before, after = backdrop.toImage(), rendered.toImage()
+    edge = page.sheet.mapTo(window, QPoint())
+    w, h = page.sheet.width(), page.sheet.height()
+    for dx, dy in ((1, 1), (w - 2, 1), (1, h - 2), (w - 2, h - 2)):
+        x, y = round((edge.x() + dx) * scale), round((edge.y() + dy) * scale)
+        assert after.pixelColor(x, y) == before.pixelColor(x, y)
+        assert after.pixelColor(x, y).name() != "#f6f7fa"
+    for dx, dy in ((23, 3), (w - 24, 3), (23, h - 4), (w - 24, h - 4)):
+        x, y = round((edge.x() + dx) * scale), round((edge.y() + dy) * scale)
+        assert after.pixelColor(x, y).name() == "#f6f7fa"
+    capture("signflow-main-certificate-light.png")
     assert {widget for widget in qapp.topLevelWidgets() if widget.isVisible()} == top_before
     page.rows.selectRow(0)
     click(page.revoke)
     session.revoke_certificate.assert_not_called()
+    capture("signflow-main-certificate-light-confirm.png")
     QTest.keyClick(page.cancel, Qt.Key.Key_Escape)
     pump(lambda: not page.confirmation.isVisible())
     assert window.pages.currentWidget() is page
@@ -278,3 +304,14 @@ def test_main_window_jobs_keep_one_page_and_do_not_confuse_refresh_with_revoke(n
     assert page.rows.item(0, 0).text() == "Вторая демо-запись"
     QTest.keyClick(page.refresh, Qt.Key.Key_Escape)
     pump(lambda: window.pages.currentWidget() is window.home_page)
+    click(window.history_button)
+    pump(lambda: window.library is not None and window.pages.currentWidget() is window.library)
+    assert window.library.sheet.geometry() == aligned_sheet
+    capture("signflow-main-history-untouched.png")
+    window.navigate_home()
+    window.resize(568, 620)
+    session.certificates.side_effect = None
+    session.certificates.return_value = payload()
+    click(window.cert)
+    pump(lambda: not window.busy and page.rows.rowCount() == 3)
+    capture("signflow-main-certificate-light-compact.png")
