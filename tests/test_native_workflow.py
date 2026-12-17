@@ -140,7 +140,7 @@ def test_device_absence_and_bad_ipa_do_not_start_install(native, pump, tmp_path,
     bridge = Mock(return_value={"event": "device_list", "devices": []})
     monkeypatch.setattr(usb, "_routed_bridge", bridge)
     window = native(monitor_device=True)
-    pump(lambda: window.connection.text() == "Нет iPhone")
+    pump(lambda: window.connection.text() == "iPhone не подключён")
     corrupt = tmp_path / "broken.ipa"
     corrupt.write_bytes(b"not an IPA")
     assert window.select(corrupt)

@@ -175,7 +175,7 @@ def test_device_chip_is_passive_and_no_hero_copy_remains(native, pump, monkeypat
     monkeypatch.setattr(usb, "device", probe)
     window = native(monitor_device=True)
     window.resize(*dimensions)
-    pump(lambda: window.connection.text() == "Нет iPhone")
+    pump(lambda: window.connection.text() == "iPhone не подключён")
     assert window.windowTitle() == "Signflow"
     assert window.connection.isVisible() and window.device_chip.height() == 34
     assert window.device_chip.focusPolicy() == Qt.FocusPolicy.NoFocus
@@ -276,3 +276,52 @@ def test_phone_does_not_show_keyboard_markers_after_pointer_focus(native, qapp):
     QTest.mouseClick(phone, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, phone.rect().center())
     qapp.processEvents()
     assert phone.hasFocus() and not phone._keyboard_focus
+
+
+@pytest.mark.parametrize("panel", ["history", "settings", "certificate", "account"])
+def test_modal_navigation_restores_only_genuine_keyboard_cue(native, pump, monkeypatch, panel):
+    from unittest.mock import Mock
+
+    monkeypatch.setattr("app.ui.widgets.animated", lambda: False)
+    window = native()
+    if panel == "history":
+        invoker, page_attr, close_attr = window.history_button, "library", "close_btn"
+    elif panel == "settings":
+        invoker, page_attr, close_attr = window.settings_button, "settings", "close_btn"
+    elif panel == "certificate":
+        window.service.session = Mock(team="synthetic-team")
+        window.service.certificates = Mock(return_value={"event": "certificates", "items": []})
+        window._render()
+        invoker, page_attr, close_attr = window.cert, "certificate_page", "back"
+    else:
+        invoker, page_attr, close_attr = window.account, "login_page", "close_btn"
+
+    def opened():
+        page = getattr(window, page_attr)
+        return page is not None and window.pages.currentWidget() is page and not window.busy and not getattr(page, "busy", False)
+
+    invoker.restore_focus(Qt.FocusReason.TabFocusReason)
+    assert invoker.keyboard_focus_visible
+    QTest.keyClick(invoker, Qt.Key.Key_Space)
+    pump(opened)
+    page = getattr(window, page_attr)
+    close_btn = getattr(page, close_attr)
+    close_btn.restore_focus(Qt.FocusReason.TabFocusReason)
+    mouse(close_btn)
+    pump(lambda: window.pages.currentWidget() is window.home_page)
+    assert invoker.hasFocus() and not invoker.keyboard_focus_visible
+    neutral = invoker.grab().toImage()
+
+    mouse(invoker)
+    pump(opened)
+    QTest.keyClick(window.focusWidget(), Qt.Key.Key_Escape)
+    pump(lambda: window.pages.currentWidget() is window.home_page)
+    assert invoker.hasFocus() and invoker.keyboard_focus_visible
+    assert invoker.grab().toImage() != neutral
+
+    mouse(invoker)
+    pump(opened)
+    close_btn.setFocus(Qt.FocusReason.TabFocusReason)
+    QTest.keyClick(close_btn, Qt.Key.Key_Space)
+    pump(lambda: window.pages.currentWidget() is window.home_page)
+    assert invoker.hasFocus() and invoker.keyboard_focus_visible

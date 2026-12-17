@@ -3,7 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QPoint, Qt, QVariantAnimation
 from PySide6.QtGui import QAccessible
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QPushButton
@@ -45,17 +45,23 @@ def test_native_wifi_opt_in_stale_offline_and_verified_install_dispatch(native, 
     window = native(monitor_device=True, installer=controller)
     pump(lambda: window.phone == PHONE)
     assert window.device_chip.toolTip() == "По USB · iOS 19.2"
-    assert window.wifi_toggle.text() == "Wi‑Fi: выкл."
+    assert window.wifi_toggle.text() == "Wi‑Fi"
     assert not window.wifi_toggle.isChecked()
     button = window.wifi_toggle
     assert isinstance(button, QPushButton) and button.isCheckable()
     assert button.focusPolicy() == Qt.FocusPolicy.StrongFocus
     assert QAccessible.queryAccessibleInterface(button).state().checkable
-    resting = button.grab().toImage().pixelColor(10, 17)
+    def color(x, y=17):
+        return button.grab().toImage().pixelColor(x, y).name()
+
+    resting = color(3)
+    off = button.grab().toImage()
     QTest.mousePress(button, Qt.MouseButton.LeftButton)
-    assert button.isDown() and button.grab().toImage().pixelColor(10, 17) != resting
+    assert button.isDown() and color(3) != resting
     QTest.mouseRelease(button, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(-3, -3))
     assert not button.isChecked() and not controller.set_requests
+    assert not button.keyboard_focus
+    assert button.accessibleName() == "Режим Wi‑Fi"
     assert "Применить" in window.wifi_toggle.toolTip()
     assert "одной сети" in window.wifi_toggle.toolTip()
 
@@ -70,11 +76,11 @@ def test_native_wifi_opt_in_stale_offline_and_verified_install_dispatch(native, 
     assert window.phone is None and not window.primary.isEnabled()
     pump(lambda: window.phone == NETWORK and not window.busy)
     assert controller.set_requests == [True]
-    assert window.wifi_toggle.hasFocus()
-    assert window.wifi_toggle.isChecked() and window.wifi_toggle.text() == "Wi‑Fi: вкл."
+    assert window.wifi_toggle.hasFocus() and button.keyboard_focus
+    assert window.wifi_toggle.isChecked() and window.wifi_toggle.text() == "Wi‑Fi"
     assert window.connection.text() == "iPhone по Wi‑Fi"
     assert QAccessible.queryAccessibleInterface(button).state().checked
-    assert button.grab().toImage().pixelColor(10, 17) != resting
+    assert button.grab().toImage() != off
     assert window.device_chip.toolTip() == "По Wi‑Fi · iOS 19.2"
     assert window.device_chip.property("ready") is True
     assert window.primary.isEnabled()
@@ -101,7 +107,7 @@ def test_native_wifi_opt_in_stale_offline_and_verified_install_dispatch(native, 
     controller.probe.return_value = NETWORK
     click(window.wifi_toggle)
     assert not window.primary.isEnabled()
-    pump(lambda: window.connection.text() == "Нет iPhone" and not window._probing)
+    pump(lambda: window.connection.text() == "iPhone не подключён" and not window._probing)
     assert controller.set_requests == [True, False]
     assert not window.wifi_toggle.isChecked() and not window.primary.isEnabled()
     assert controller.execute.call_count == 1
@@ -132,7 +138,7 @@ def test_old_inflight_probe_cannot_restore_ready_during_wifi_change(native, pump
         assert window.busy and window.phone is None and window.device_caption == "Поиск iPhone…"
     finally:
         release.set()
-    pump(lambda: controller.probe.call_count >= 2 and window.connection.text() == "Нет iPhone")
+    pump(lambda: controller.probe.call_count >= 2 and window.connection.text() == "iPhone не подключён")
     assert window.phone is None and window.device_chip.property("ready") is False
     assert controller.set_requests == [True]
     controller.execute.assert_not_called()
@@ -155,7 +161,7 @@ def test_bridge_and_helper_faults_are_not_empty_device_lists(native, pump, tmp_p
         click(window.wifi_toggle)
         pump(lambda: window.phone == NETWORK and window.wifi_toggle.isChecked())
     chip, icon, caption_widget = window.device_chip, window.device_icon, window.connection
-    assert (chip.width(), window.wifi_toggle.width(), window.device_row.width()) == (148, 108, 264)
+    assert (chip.width(), window.wifi_toggle.width(), window.device_row.width()) == (176, 80, 264)
     if wifi:
         assert caption_widget.text() == "iPhone по Wi‑Fi"
     assert caption_widget.x() - icon.x() - icon.width() == 6
@@ -190,3 +196,81 @@ def test_bridge_and_helper_faults_are_not_empty_device_lists(native, pump, tmp_p
         else:
             assert window.device_chip.toolTip() not in (BRIDGE_HINT, HELPER_HINT)
     controller.execute.assert_not_called()
+
+
+def test_constellation_flows_inside_key_only_when_activated(native, monkeypatch, pump):
+    monkeypatch.setattr("app.ui.main_window.animated", lambda: True)
+    window = native()
+    button = window.wifi_toggle
+    motion = button._drift
+    assert motion.state() == QVariantAnimation.State.Stopped
+    button.set_switching(True)
+    button.setChecked(True)
+    assert motion.state() == QVariantAnimation.State.Stopped
+    button.set_switching(False)
+    assert motion.duration() == 4200 and motion.loopCount() == -1
+    assert motion.state() == QVariantAnimation.State.Running
+    motion.setCurrentTime(600)
+    first = button.grab().toImage()
+    motion.setCurrentTime(1500)
+    second = button.grab().toImage()
+    assert second != first
+    assert any(first.pixelColor(x, y) != second.pixelColor(x, y)
+               for x in range(10, 70) for y in range(6, 27))
+    assert first.pixelColor(0, 0) == second.pixelColor(0, 0)
+    window._wifi_enabled = True
+    window._render()
+    assert motion.currentTime() >= 1500
+    motion.setCurrentTime(4300)
+    assert motion.state() == QVariantAnimation.State.Running and motion.currentLoop() >= 1
+    window.hide()
+    assert motion.state() == QVariantAnimation.State.Stopped
+    window.show()
+    assert motion.state() == QVariantAnimation.State.Running
+    button.setChecked(False)
+    assert motion.state() == QVariantAnimation.State.Stopped
+
+
+def test_constellation_key_uses_static_on_shape_when_animation_is_disabled(native, monkeypatch):
+    monkeypatch.setattr("app.ui.main_window.animated", lambda: False)
+    window = native()
+    button = window.wifi_toggle
+    off = button.grab().toImage()
+    button.setChecked(True)
+    assert button.grab().toImage() != off
+    assert button._drift.state() == QVariantAnimation.State.Stopped
+
+def test_passive_device_constellation_runs_through_disconnect_usb_and_wifi(native, pump, tmp_path, monkeypatch):
+    from app.ui.main_window import NO_PHONE, WIFI_READY
+
+    monkeypatch.setattr("app.ui.main_window.animated", lambda: True)
+    controller = SimulatedController(tmp_path / "device-constellation")
+    controller.probe.return_value = None
+    window = native(monitor_device=True, installer=controller)
+    chip = window.device_chip
+    motion = chip._drift
+    pump(lambda: window.connection.text() == NO_PHONE)
+    assert motion.state() == QVariantAnimation.State.Running
+    assert chip.focusPolicy() == Qt.FocusPolicy.NoFocus
+    assert window.wifi_toggle._drift.state() == QVariantAnimation.State.Stopped
+    motion.setCurrentTime(400)
+    first = chip.grab().toImage()
+    motion.setCurrentTime(1000)
+    second = chip.grab().toImage()
+    assert first != second and first.pixelColor(8, 16) == second.pixelColor(8, 16)
+    controller.probe.return_value = PHONE
+    window.poll_timer.start(0)
+    pump(lambda: window.phone == PHONE)
+    assert motion.currentTime() >= 1000 and motion.state() == QVariantAnimation.State.Running
+    assert chip.property("link") == "usb" and chip.property("ready") is True
+    controller.probe.return_value = NETWORK
+    click(window.wifi_toggle)
+    pump(lambda: window.connection.text() == WIFI_READY)
+    assert motion.currentTime() >= 1000 and motion.state() == QVariantAnimation.State.Running
+    assert chip.property("link") == "wifi" and chip.property("ready") is True
+    window.hide()
+    assert motion.state() == QVariantAnimation.State.Stopped
+    monkeypatch.setattr("app.ui.main_window.animated", lambda: False)
+    window.show()
+    assert motion.state() == QVariantAnimation.State.Stopped
+    assert window.wifi_toggle._drift.state() == QVariantAnimation.State.Stopped

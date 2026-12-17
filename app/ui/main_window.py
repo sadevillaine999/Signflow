@@ -1,11 +1,11 @@
 """Signflow's real native desktop entry and application-state presentation."""
 
-from math import ceil
+from math import ceil, cos, sin, tau
 from pathlib import Path
 from time import monotonic
 
-from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QKeySequence, QShortcut
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, QVariantAnimation, Signal
+from PySide6.QtGui import QColor, QFont, QKeySequence, QLinearGradient, QRadialGradient, QPainter, QPainterPath, QPen, QShortcut
 from PySide6.QtWidgets import (
     QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
     QMainWindow, QPushButton, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
@@ -20,7 +20,7 @@ from .library import Library
 from .login_page import PENDING, LoginPage
 from .logout import LogoutPage
 from .phone import Horizon, PhoneView
-from .widgets import FlowButton, image, label
+from .widgets import FlowButton, animated, image, label
 
 
 MAIN_STYLE = """
@@ -31,27 +31,6 @@ QFrame#deviceChip[ready="true"][link="wifi"] { background-color: #244763; border
 QLabel#deviceCaption { color: #e8f0f8; font-size: 12px; font-weight: 600; }
 QFrame#deviceChip[ready="true"] QLabel#deviceCaption { color: #d7f0e9; }
 QFrame#deviceChip[ready="true"][link="wifi"] QLabel#deviceCaption { color: #d9edff; }
-QPushButton#wifiTransport {
-    color: #e9f4fd;
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #30495f, stop:1 #233a50);
-    border: 1px solid #6b879f; border-bottom: 2px solid #142b40;
-    border-radius: 6px; font-size: 13px; font-weight: 600;
-    padding-top: 1px;
-}
-QPushButton#wifiTransport:hover {
-    background: #38536a; border-color: #8ca9bf; border-bottom-color: #1a344a;
-}
-QPushButton#wifiTransport:checked {
-    color: #e3f6ff; background: #263f56; border-color: #91c8e9; border-bottom-color: #5382a3;
-}
-QPushButton#wifiTransport:checked:hover { background: #354f67; }
-QPushButton#wifiTransport:pressed, QPushButton#wifiTransport:checked:pressed {
-    background: #1b2f43; padding-top: 2px;
-}
-QPushButton#wifiTransport:focus { border-color: #e1f3ff; }
-QPushButton#wifiTransport:disabled {
-    color: #9cb1c3; background: #253b50; border-color: #445e75; border-bottom-color: #263b51;
-}
 QFrame#fileSummary { background-color: #172d44; border: 1px solid #45627e; border-radius: 13px; }
 QLabel#fileSelection { color: #f0f6fc; font-size: 14px; font-weight: 600; }
 QLabel#fileInfo { color: #c3d6e7; font-size: 12px; }
@@ -79,11 +58,10 @@ HOME_PRIMARY_WIDTH = 156
 HOME_PICK_HEIGHT = 48
 HOME_PICK_WIDTH = 264
 DEVICE_ROW_GAP = 8
-DEVICE_BUTTON_WIDTH = 108
+DEVICE_BUTTON_WIDTH = 80
 DEVICE_CAPTION_GAP = 6
 DEVICE_CONTROL_HEIGHT = 34
 DEVICE_SHORT_CAPTIONS = {
-    NO_PHONE: "Нет iPhone",
     "iPhone подключён": "iPhone по USB",
     WIFI_CHECKING: "Проверка Wi‑Fi…",
     WIFI_UNVERIFIED: "Wi‑Fi не проверен",
@@ -93,6 +71,212 @@ DEVICE_SHORT_CAPTIONS = {
     WRONG_PHONE: "Другой iPhone",
 }
 POLL_MS = 3000
+
+
+def _constellation(painter, bounds, phase, *, softness=1.0):
+    """Paint two quiet depth layers without touching the widget's real label."""
+    painter.save()
+    painter.translate(bounds.left(), bounds.top())
+    painter.scale(bounds.width() / 80, bounds.height() / 34)
+    center = QPointF(40 + 12 * sin(phase), 15 + 2 * cos(phase))
+    glow = QRadialGradient(center, 43)
+    glow.setColorAt(0, QColor(68, 139, 201, round(101 * softness)))
+    glow.setColorAt(.62, QColor(42, 109, 175, round(55 * softness)))
+    glow.setColorAt(1, QColor(20, 50, 91, 0))
+    painter.fillRect(QRectF(0, 0, 80, 34), glow)
+    painter.setPen(Qt.PenStyle.NoPen)
+    for layer, points, radius, alpha in (
+        (0, ((13, 8), (25, 24), (41, 8), (56, 21), (69, 9)), .50, 124),
+        (1, ((16, 21), (31, 8), (49, 25), (63, 14)), .82, 195),
+    ):
+        for index, (x, y) in enumerate(points):
+            phi = phase + index * .61 + layer * 1.3
+            x += (3.2 + layer * 2.7) * sin(phi)
+            y += (1.25 + layer * 1.15) * cos(phi + .4)
+            if layer:
+                painter.setBrush(QColor(119, 197, 245, round(31 * softness)))
+                painter.drawEllipse(QPointF(x, y), 2.1, 2.1)
+            painter.setBrush(QColor(184, 216, 248, round(alpha * softness)))
+            painter.drawEllipse(QPointF(x, y), radius, radius)
+    painter.restore()
+
+
+class ConstellationMotion(QVariantAnimation):
+    """A low-rate paint clock; a hidden control generates no wakeups."""
+
+    def __init__(self, owner):
+        super().__init__(owner)
+        self._owner = owner
+        self._frame = -1
+        self.setDuration(4200)
+        self.setStartValue(0.0)
+        self.setEndValue(tau)
+        self.setLoopCount(-1)
+        self.valueChanged.connect(self._paint_frame)
+
+    def _paint_frame(self, _value):
+        frame = self.currentLoopTime() // 42
+        if frame != self._frame:
+            self._frame = frame
+            self._owner.update()
+
+    def sync(self, active):
+        moving = self.state() == QVariantAnimation.State.Running
+        if active and self._owner.isVisible() and animated():
+            if not moving:
+                self.start()
+        elif moving:
+            self.stop()
+        self._owner.update()
+
+    def phase(self):
+        return float(self.currentValue() or 0.0) if self.state() == QVariantAnimation.State.Running else 0.0
+
+
+class DeviceChip(QFrame):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self._drift = ConstellationMotion(self)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._drift.sync(True)
+
+    def hideEvent(self, event):
+        self._drift.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        inset = QRectF(self.rect()).adjusted(13, 2, -13, -2)
+        clip = QPainterPath()
+        clip.addRoundedRect(inset, 7, 7)
+        painter.setClipPath(clip)
+        # Keep the connection color and readable foreground independent of decoration.
+        _constellation(painter, inset, self._drift.phase(),
+                       softness=.37 if self.property("ready") else .28)
+
+
+class WifiSwitch(QPushButton):
+    """Native checkable action with a quiet animated glass surface."""
+
+    def __init__(self, parent):
+        super().__init__("Wi‑Fi", parent)
+        self.setCheckable(True)
+        self.keyboard_focus = False
+        self._switching = False
+        self._drift = ConstellationMotion(self)
+        self.toggled.connect(self._sync_drift)
+
+    def set_switching(self, switching):
+        self._switching = switching
+        self._sync_drift()
+
+    def _sync_drift(self):
+        self._drift.sync(self.isChecked() and not self._switching)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._sync_drift()
+
+    def hideEvent(self, event):
+        self._drift.stop()
+        super().hideEvent(event)
+
+    def focusInEvent(self, event):
+        if event.reason() != Qt.FocusReason.ActiveWindowFocusReason:
+            self.keyboard_focus = event.reason() in (
+                Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason, Qt.FocusReason.ShortcutFocusReason,
+            )
+        super().focusInEvent(event)
+        self.update()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Select):
+            self.keyboard_focus = True
+            self.update()
+        super().keyPressEvent(event)
+
+    def mousePressEvent(self, event):
+        self.keyboard_focus = False
+        super().mousePressEvent(event)
+        self.update()
+
+    @staticmethod
+    def _glass_path(rect):
+        x, y, r, b = rect.left(), rect.top(), rect.right(), rect.bottom()
+        path = QPainterPath(QPointF(x + 7, y))
+        path.lineTo(r - 8, y)
+        path.quadTo(r - 5, y, r - 3.5, y + 2.5)
+        path.quadTo(r, y + 5.5, r, y + 8.5)
+        path.lineTo(r, b - 8)
+        path.quadTo(r, b - 5, r - 2.5, b - 3)
+        path.quadTo(r - 5.5, b, r - 8.5, b)
+        path.lineTo(x + 8, b)
+        path.quadTo(x + 5, b, x + 3, b - 2.5)
+        path.quadTo(x, b - 5.5, x, b - 8.5)
+        path.lineTo(x, y + 8)
+        path.quadTo(x, y + 5, x + 2.5, y + 3)
+        path.quadTo(x + 5, y, x + 7, y)
+        path.closeSubpath()
+        return path
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        enabled, active = self.isEnabled(), self.isChecked() and not self._switching
+        body = QRectF(self.rect()).adjusted(2.5, 2.5, -2.5, -2.5)
+        if self.isDown():
+            body.adjust(1, 1, -1, -1)
+        shape = self._glass_path(body)
+        if enabled and self.hasFocus() and self.keyboard_focus:
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor("#c4e9ff"), 1.15))
+            painter.drawPath(self._glass_path(body.adjusted(-1.7, -1.7, 1.7, 1.7)))
+
+        glass = QLinearGradient(body.topLeft(), body.bottomLeft())
+        glass.setColorAt(0, QColor("#233653" if active else "#2b4259"))
+        glass.setColorAt(.50, QColor("#141c3b" if active else "#21364b"))
+        glass.setColorAt(1, QColor("#101932" if active else "#162a3e"))
+        painter.fillPath(shape, glass)
+        if active:
+            painter.save()
+            painter.setClipPath(shape)
+            _constellation(painter, QRectF(self.rect()), self._drift.phase())
+            tint = QLinearGradient(body.topLeft(), body.bottomLeft())
+            tint.setColorAt(0, QColor(211, 234, 255, 22))
+            tint.setColorAt(.40, QColor(83, 129, 165, 0))
+            tint.setColorAt(1, QColor(10, 28, 55, 60))
+            painter.fillPath(shape, tint)
+            painter.restore()
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor("#5d779d" if active else "#58728a"), .95))
+        painter.drawPath(shape)
+
+        x, y = 21, self.height() / 2 + 4
+        ink = QColor("#e6f8ff" if active else "#a5b4c3")
+        painter.setPen(QPen(ink, 1.25, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        for ring in (3.4, 6.2, 9.0):
+            painter.drawArc(QRectF(x - ring, y - ring, ring * 2, ring * 2), 47 * 16, 86 * 16)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(ink)
+        painter.drawEllipse(QPointF(x, y), 1.05, 1.05)
+        if not active:
+            start, end = QPointF(x - 6, y - 10), QPointF(x + 6, y + 1)
+            painter.setPen(QPen(QColor("#192b3e"), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawLine(start, end)
+            painter.setPen(QPen(ink, 1.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.drawLine(start, end)
+
+        font = QFont(self.font())
+        font.setPixelSize(13)
+        font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(font)
+        painter.setPen(QColor("#f4faff" if enabled else "#9aafc1"))
+        painter.drawText(QRectF(34, 0, self.width() - 42, self.height()),
+                         Qt.AlignmentFlag.AlignCenter, self.text())
 
 
 class MainWindow(QMainWindow):
@@ -197,7 +381,7 @@ class MainWindow(QMainWindow):
         device_layout.setContentsMargins(0, 0, 0, 0)
         device_layout.setSpacing(DEVICE_ROW_GAP)
         self.device_row.setFixedWidth(HOME_PICK_WIDTH)
-        self.device_chip = QFrame(self.device_row)
+        self.device_chip = DeviceChip(self.device_row)
         self.device_chip.setObjectName("deviceChip")
         self.device_chip.setFixedSize(HOME_PICK_WIDTH - DEVICE_ROW_GAP - DEVICE_BUTTON_WIDTH, DEVICE_CONTROL_HEIGHT)
         self.device_chip.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -213,13 +397,12 @@ class MainWindow(QMainWindow):
         chip_layout.addWidget(self.connection, alignment=Qt.AlignmentFlag.AlignVCenter)
         chip_layout.addStretch(1)
         device_layout.addWidget(self.device_chip)
-        self.wifi_toggle = QPushButton(self.device_row)
+        self.wifi_toggle = WifiSwitch(self.device_row)
         self.wifi_toggle.setObjectName("wifiTransport")
         self.wifi_toggle.setFixedSize(DEVICE_BUTTON_WIDTH, DEVICE_CONTROL_HEIGHT)
         self.wifi_toggle.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.wifi_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
         self.wifi_toggle.setAutoDefault(False)
-        self.wifi_toggle.setCheckable(True)
         self.wifi_toggle.setToolTip(WIFI_HINT)
         self.wifi_toggle.setAccessibleDescription(" ".join(WIFI_HINT.splitlines()))
         self.wifi_toggle.clicked.connect(self._set_wifi_enabled)
@@ -351,10 +534,12 @@ class MainWindow(QMainWindow):
             color = "#bedfff" if connected and icon == "wifi" else "#c8eddf" if connected else "#c1d6e8"
             self.device_icon.setPixmap(image(icon, 16, color))
         self.wifi_toggle.setEnabled(enabled and self.monitor_device)
+        self.wifi_toggle.set_switching(self._wifi_requested is not None)
         self.wifi_toggle.setChecked(self._wifi_enabled if self._wifi_requested is None else self._wifi_requested)
-        self.wifi_toggle.setText("Wi‑Fi: " + ("…" if self._wifi_requested is not None
-                                           else "вкл." if self._wifi_enabled else "выкл."))
-        self.wifi_toggle.setAccessibleName("Разрешить подключение по Wi‑Fi")
+        self.wifi_toggle.setAccessibleName(
+            "Переключаем режим Wi‑Fi" if self._wifi_requested is not None else "Режим Wi‑Fi"
+        )
+        self.device_chip._drift.sync(True)
         self.device_chip.setToolTip(self.device_details)
         margins = self.device_chip.layout().contentsMargins()
         available = (self.device_chip.width() - self.device_icon.width() - DEVICE_CAPTION_GAP
@@ -548,6 +733,8 @@ class MainWindow(QMainWindow):
             self._render()
             return
         restore_focus = self.wifi_toggle.hasFocus()
+        restore_reason = (Qt.FocusReason.TabFocusReason if self.wifi_toggle.keyboard_focus
+                          else Qt.FocusReason.OtherFocusReason)
         self.poll_timer.stop()
         self.wifi_deadline.stop()
         self._invalidate_probe()
@@ -574,7 +761,7 @@ class MainWindow(QMainWindow):
                 self._render()
             if (restore_focus and self.focusWidget() is shifted_focus
                     and self.pages.currentWidget() is self.home_page):
-                self.wifi_toggle.setFocus(Qt.FocusReason.OtherFocusReason)
+                self.wifi_toggle.setFocus(restore_reason)
             self.poll_timer.start(0)
 
         self.jobs.run(lambda: self.service.set_wifi_enabled(enabled), received)
@@ -678,13 +865,14 @@ class MainWindow(QMainWindow):
         self._render()
         return self.login_page
 
-    def _leave_login(self):
+    def _leave_login(self, reason=None):
+        reason = self._dismissal_reason() if reason is None else reason
         origin, self._login_origin = self._login_origin, None
         if self.login_open:
             self._switch_page(origin if origin is not None and self.pages.indexOf(origin) >= 0 else self.home_page)
         self.login_page.reset()
         self._render()
-        self.account.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.account.restore_focus(reason)
 
     def _submit_login(self, stage, request, remember):
         if self.busy or self._closing or not self.login_open or self.login_page.stage != stage:
@@ -704,11 +892,12 @@ class MainWindow(QMainWindow):
 
         self.jobs.run(work, self._login_received)
 
-    def _cancel_login(self):
+    def _cancel_login(self, *, keyboard=False):
         if not self.login_open or self.busy or self._closing:
             return
+        reason = self._dismissal_reason(keyboard)
         if self.login_page.stage == "credentials":
-            self._leave_login()
+            self._leave_login(reason)
             return
         self.login_page.set_working("Отменяем вход…")
         self._begin("login", "Отменяем вход…")
@@ -719,7 +908,7 @@ class MainWindow(QMainWindow):
             except Exception:
                 message = "Не удалось завершить сеанс Windows."
             self.operation = ""
-            self._leave_login()
+            self._leave_login(reason)
             self._finish(message, "neutral" if message == "Вход отменён." else "error")
 
         self.jobs.run(self.service.cancel_login, done)
@@ -736,16 +925,18 @@ class MainWindow(QMainWindow):
             self._switch_page(self.logout_page)
         self.logout_page.present()
 
-    def _cancel_logout(self):
+    def _cancel_logout(self, *, keyboard=False):
         if self.pages.currentWidget() is not self.logout_page:
             return
+        reason = self._dismissal_reason(keyboard)
         origin = self._logout_origin
         self._switch_page(origin if origin is not None and self.pages.indexOf(origin) >= 0 else self.home_page)
-        self.account.setFocus(Qt.FocusReason.OtherFocusReason)
+        self.account.restore_focus(reason)
 
     def _confirm_logout(self):
         if self.pages.currentWidget() is not self.logout_page or self.busy or self._closing:
             return
+        reason = self._dismissal_reason()
         if not self.service.team:
             self.navigate_home()
             return
@@ -764,7 +955,7 @@ class MainWindow(QMainWindow):
             else:
                 self._finish("Сеанс завершён.")
             if self.pages.currentWidget() is self.home_page:
-                self.account.setFocus(Qt.FocusReason.OtherFocusReason)
+                self.account.restore_focus(reason)
 
         self.jobs.run(lambda: self.service.logout(forget=True), done)
 
@@ -811,31 +1002,40 @@ class MainWindow(QMainWindow):
         self.settings_button.set_tone("ink" if page is self.settings else "nav")
         self.cert.set_tone("ink" if page is self.certificate_page else "quiet")
 
-    def navigate_home(self):
+    def _dismissal_reason(self, keyboard=False):
+        prior = self.focusWidget()
+        keyboard = keyboard or isinstance(prior, FlowButton) and prior.keyboard_focus_visible
+        return Qt.FocusReason.TabFocusReason if keyboard else Qt.FocusReason.OtherFocusReason
+
+    def navigate_home(self, *, keyboard=False):
         if self.login_open:
-            self._cancel_login()
+            self._cancel_login(keyboard=keyboard)
             return
+        reason = self._dismissal_reason(keyboard)
         previous = self.pages.currentWidget()
         self._switch_page(self.home_page)
         if previous is self.library:
-            self.history_button.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.history_button.restore_focus(reason)
         elif previous is self.settings:
-            self.settings_button.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.settings_button.restore_focus(reason)
         elif previous is self.certificate_page and self.cert.isVisible():
-            self.cert.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.cert.restore_focus(reason)
 
     def _escape_page(self):
         current = self.pages.currentWidget()
         if current is self.library:
-            self.library.escape()
+            if self.library.key is None:
+                self.navigate_home(keyboard=True)
+            else:
+                self.library.escape()
         elif current is self.certificate_page and not self.certificate_page.escape():
-            self.navigate_home()
+            self.navigate_home(keyboard=True)
         elif current is self.settings and not self.settings.escape():
-            self.navigate_home()
+            self.navigate_home(keyboard=True)
         elif current is self.logout_page:
-            self._cancel_logout()
+            self._cancel_logout(keyboard=True)
         elif current is self.login_page:
-            self._cancel_login()
+            self._cancel_login(keyboard=True)
 
     def _open_certificates(self):
         if self.busy or not self.service.team or self._closing:

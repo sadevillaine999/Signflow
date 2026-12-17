@@ -87,6 +87,7 @@ class FlowButton(QPushButton):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMinimumHeight(38)
         self._hover = False
+        self._keyboard_focus = False
         self._sweep = -0.5
         self._animation = QVariantAnimation(self)
         self._animation.setStartValue(-0.45)
@@ -127,10 +128,40 @@ class FlowButton(QPushButton):
         self.update()
         super().leaveEvent(event)
 
+    @property
+    def keyboard_focus_visible(self):
+        return self.hasFocus() and self._keyboard_focus
+
+    def restore_focus(self, reason):
+        self._keyboard_focus = reason == Qt.FocusReason.TabFocusReason
+        self.setFocus(reason)
+        self.update()
+
     def focusInEvent(self, event):
-        if event.reason() in (Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason, Qt.FocusReason.ShortcutFocusReason):
+        reason = event.reason()
+        if reason != Qt.FocusReason.ActiveWindowFocusReason:
+            self._keyboard_focus = reason in (
+                Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason, Qt.FocusReason.ShortcutFocusReason,
+            )
+        if self._keyboard_focus:
             self._start_sweep()
         super().focusInEvent(event)
+        self.update()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self.update()
+
+    def mousePressEvent(self, event):
+        self._keyboard_focus = False
+        super().mousePressEvent(event)
+        self.update()
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Space, Qt.Key.Key_Select, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            self._keyboard_focus = True
+            self.update()
+        super().keyPressEvent(event)
 
     def paintEvent(self, event):
         painter = QPainter(self)
@@ -154,7 +185,7 @@ class FlowButton(QPushButton):
             for stop, opacity in ((0, 0), (.34, 30), (.58, 140), (.76, 48), (1, 0)):
                 grad.setColorAt(stop, QColor(204, 236, 255, opacity))
             painter.fillPath(shape, grad)
-        painter.setPen(QPen(QColor("#5b96cb") if self.hasFocus() else border, 1.6 if self.hasFocus() else 1))
+        painter.setPen(QPen(QColor("#5b96cb") if self.keyboard_focus_visible else border, 1.6 if self.keyboard_focus_visible else 1))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(shape)
         font = QFont(self.font())
