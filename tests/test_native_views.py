@@ -219,6 +219,10 @@ def test_history_stays_in_main_shell_and_escape_restores_navigation(native, qapp
     history = window.library
     assert window.pages.currentWidget() is history
     assert history.window() is window and not history.isWindow()
+    assert history.sheet.window() is window and not history.sheet.isWindow()
+    assert history.sheet.width() <= 850
+    assert history.summary.text() == "Файлов: 30 · Подтверждённых установок: 30"
+    assert history.close_btn.accessibleName() == "Закрыть историю"
     assert window.windowTitle() == "Signflow"
     assert at_home_width(history) and history.summary.sizeHint().width() <= history.summary.width()
     assert history.search.hasFocus()
@@ -232,8 +236,8 @@ def test_history_stays_in_main_shell_and_escape_restores_navigation(native, qapp
     assert "кириллическое" in title and len(title) > 40
     QTest.keyClick(history.carousel.back_button, Qt.Key.Key_Escape)
     pump(lambda: history.key is None and scrollbar.value() == y)
-    assert history.cards[12].hasFocus()
-    QTest.keyClick(history.cards[12], Qt.Key.Key_Escape)
+    assert history.cards[12][1].hasFocus()
+    QTest.keyClick(history.cards[12][1], Qt.Key.Key_Escape)
     assert window.pages.currentWidget() is window.home_page
     assert window.history_button.hasFocus()
     assert {widget for widget in qapp.topLevelWidgets() if widget.isVisible()} == before

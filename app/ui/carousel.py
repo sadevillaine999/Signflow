@@ -16,9 +16,8 @@ class Track(QScrollBar):
     grabbed = Signal()
     released = Signal()
 
-    def __init__(self, parent, *, dark=False):
+    def __init__(self, parent):
         super().__init__(Qt.Orientation.Horizontal, parent)
-        self.dark = dark
         self.setFixedHeight(16)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -40,13 +39,10 @@ class Track(QScrollBar):
         painter.setPen(Qt.PenStyle.NoPen)
         y = self.height() / 2
         thick = 5 if self.underMouse() or self._grip is not None else 3
-        painter.setBrush(QColor("#2b435a" if self.dark else "#dce4ec"))
+        painter.setBrush(QColor("#dce4ec"))
         painter.drawRoundedRect(QRectF(0, y - thick / 2, self.width(), thick), 2.5, 2.5)
         offset, thumb = self.geometry_for()
-        if self.dark:
-            painter.setBrush(QColor("#a1bad0" if thick == 5 else "#658098"))
-        else:
-            painter.setBrush(QColor("#426887" if thick == 5 else "#889eb4"))
+        painter.setBrush(QColor("#426887") if thick == 5 else QColor("#889eb4"))
         painter.drawRoundedRect(QRectF(offset, y - thick / 2, thumb, thick), 2.5, 2.5)
         if self.hasFocus():
             painter.setBrush(Qt.BrushStyle.NoBrush)
@@ -98,21 +94,19 @@ class Carousel(QWidget):
     selected = Signal(object)
     back = Signal()
 
-    def __init__(self, parent=None, *, dark=False):
+    def __init__(self, parent=None):
         super().__init__(parent)
-        self.dark = dark
-        quiet = "quiet" if dark else "outline"
         self.setObjectName("fileCarousel")
         layout = QGridLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setHorizontalSpacing(8)
         layout.setVerticalSpacing(3)
         layout.setColumnStretch(2, 1)
-        self.back_button = FlowButton("Все файлы", self, style=quiet)
+        self.back_button = FlowButton("Все файлы", self, icon=None)
         self.back_button.setMinimumWidth(94)
         self.back_button.clicked.connect(self.back)
-        self.previous = FlowButton(parent=self, style=quiet, icon="left")
-        self.next = FlowButton(parent=self, style=quiet, icon="right")
+        self.previous = FlowButton(parent=self, icon="left")
+        self.next = FlowButton(parent=self, icon="right")
         for button, text in ((self.previous, "Предыдущий файл"), (self.next, "Следующий файл")):
             button.setAccessibleName(text)
             button.setToolTip(text)
@@ -125,7 +119,7 @@ class Carousel(QWidget):
         self.cards = QHBoxLayout(self.tape)
         self.cards.setContentsMargins(0, 0, 0, 0)
         self.cards.setSpacing(CARD_GAP)
-        self.track = Track(self, dark=dark)
+        self.track = Track(self)
         layout.addWidget(self.back_button, 0, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(self.previous, 0, 1, Qt.AlignmentFlag.AlignVCenter)
         layout.addWidget(self.clip, 0, 2)
@@ -161,7 +155,7 @@ class Carousel(QWidget):
         self.buttons.clear()
         self.keys.clear()
         for index, (identity, name) in enumerate(files):
-            b = FlowButton(name, self.tape, style="quiet" if self.dark else "outline", icon="ipa")
+            b = FlowButton(name, self.tape, icon="ipa")
             # With text a parcel takes its normal inline size.
             b.setFixedSize(CARD_WIDTH, CARD_HEIGHT)
             b.setCheckable(True)
@@ -234,10 +228,7 @@ class Carousel(QWidget):
     def _mark(self):
         for i, button in enumerate(self.buttons):
             button.setChecked(i == self.current)
-            button.set_tone(
-                ("primary" if i == self.current else "quiet") if self.dark
-                else ("ink" if i == self.current else "outline")
-            )
+            button.set_tone("ink" if i == self.current else "outline")
         multiple = len(self.keys) > 1
         self.previous.setVisible(multiple)
         self.next.setVisible(multiple)
