@@ -13,7 +13,7 @@ from PySide6.QtGui import QFont, QFontDatabase, QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app import apple, usb
-from app.ui.main_window import MainWindow
+from app.ui.main_window import HOME_ACTION_HEIGHT, HOME_PRIMARY_WIDTH, MainWindow
 
 
 def image_path():
@@ -91,12 +91,31 @@ def self_check(output: Path):
                         or settings.isWindow() or settings.window() is not window
                         or settings.tree.rowCount() != 0
                         or any(w.isVisible() and w is not window for w in app.topLevelWidgets())
-                        or window.primary.height() != window.settings_button.height()
-                        or window.replace.height() != window.settings_button.height()):
+                        or window.primary.height() != HOME_ACTION_HEIGHT
+                        or window.replace.height() != HOME_ACTION_HEIGHT
+                        or window.primary.width() < HOME_PRIMARY_WIDTH):
                     raise RuntimeError("The embedded Settings page or Home button size is wrong.")
                 window.navigate_home()
+                home_size = [window.primary.width(), window.primary.height()]
+                window._account()  # Render only. There is no session, credentials or worker request.
+                app.processEvents()
+                login = window.login_page
+                if (login is None or login.isWindow() or login.window() is not window
+                        or window.pages.currentWidget() is not login or login.stage != "credentials"
+                        or login.secret.text()
+                        or any(w.isVisible() and w is not window for w in app.topLevelWidgets())
+                        or len(window.wifi_toggle.toolTip().splitlines()) != 3):
+                    raise RuntimeError("The embedded sign-in page or Wi-Fi hint didn't render.")
+                login_capture = login.sheet.grab()
+                if login_capture.isNull():
+                    raise RuntimeError("The native sign-in sheet didn't paint.")
+                login.cancel.click()
+                if window.pages.currentWidget() is not window.home_page or window.busy:
+                    raise RuntimeError("Rendering sign-in triggered an operation.")
                 report.update(settings_embedded=True, settings_render_size=[capture.width(), capture.height()],
-                              home_button_height=window.primary.height())
+                              home_button_height=home_size[1], home_button_width=home_size[0],
+                              login_embedded=True, login_render_size=[login_capture.width(), login_capture.height()],
+                              wifi_hint_lines=3)
                 with output.open("x", encoding="utf-8") as file:
                     json.dump(report, file, ensure_ascii=False, indent=2)
             except Exception:

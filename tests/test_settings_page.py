@@ -45,7 +45,8 @@ def test_settings_is_an_embedded_light_page_and_can_close_with_escape(native, qa
     assert page.scroll.horizontalScrollBar().maximum() == 0
     QTest.keyClick(page.close_btn, Qt.Key.Key_Escape)
     assert window.pages.currentWidget() is window.home_page and window.settings_button.hasFocus()
-    assert window.primary.height() == window.settings_button.height() == window.replace.height()
+    assert window.primary.height() == window.replace.height() == 44
+    assert window.settings_button.height() == 38
     assert window.primary.roundness == window.history_button.roundness == window.replace.roundness
 
 

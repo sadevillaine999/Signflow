@@ -112,7 +112,7 @@ class Library(QWidget):
         self.sheet = QWidget(self)
         self.sheet.setObjectName("libraryPane")
         self.sheet.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.sheet.setStyleSheet(LIGHT)
+        self.sheet.setStyleSheet(LIGHT + 'QWidget#libraryPane { border-radius: 20px; }')
         self.eligibility = eligibility
         self._grid_y = 0
         self._displayed_columns = 0
