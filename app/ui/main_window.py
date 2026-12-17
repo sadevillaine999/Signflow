@@ -8,7 +8,7 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-    QMainWindow, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
+    QMainWindow, QPushButton, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from .. import certificates, usb
@@ -25,12 +25,22 @@ from .widgets import FlowButton, image, label
 
 MAIN_STYLE = """
 QLabel#wordmark { color: #f9fbff; }
-QFrame#deviceChip { background-color: #284157; border: 1px solid #536e84; border-radius: 16px; }
+QFrame#deviceChip { background-color: #284157; border: 1px solid #536e84; border-radius: 9px; }
 QFrame#deviceChip[ready="true"] { background-color: #234946; border-color: #4a746b; }
 QFrame#deviceChip[ready="true"][link="wifi"] { background-color: #244763; border-color: #517da0; }
-QLabel#deviceCaption { color: #e8f0f8; font-size: 13px; font-weight: 600; }
+QLabel#deviceCaption { color: #e8f0f8; font-size: 12px; font-weight: 600; }
 QFrame#deviceChip[ready="true"] QLabel#deviceCaption { color: #d7f0e9; }
 QFrame#deviceChip[ready="true"][link="wifi"] QLabel#deviceCaption { color: #d9edff; }
+QPushButton#wifiTransport {
+    color: #f0f7ff; background: #355977; border: 2px solid #6e91b0;
+    border-radius: 7px; font-size: 13px; font-weight: 600;
+}
+QPushButton#wifiTransport:hover { background: #416c90; }
+QPushButton#wifiTransport:checked { background: #236994; border-color: #80badb; }
+QPushButton#wifiTransport:checked:hover { background: #2b79a5; }
+QPushButton#wifiTransport:pressed, QPushButton#wifiTransport:checked:pressed { background: #224662; }
+QPushButton#wifiTransport:focus { border-color: #e1f3ff; }
+QPushButton#wifiTransport:disabled { color: #9cb1c3; background: #253b50; border-color: #445e75; }
 QFrame#fileSummary { background-color: #172d44; border: 1px solid #45627e; border-radius: 13px; }
 QLabel#fileSelection { color: #f0f6fc; font-size: 14px; font-weight: 600; }
 QLabel#fileInfo { color: #c3d6e7; font-size: 12px; }
@@ -44,7 +54,7 @@ WIFI_HINT = (
 )
 WIFI_CHECKING = "Проверяем связь по Wi‑Fi…"
 WIFI_UNVERIFIED = "Связь по Wi‑Fi не подтверждена"
-WIFI_READY = "iPhone подключён по Wi‑Fi"
+WIFI_READY = "iPhone по Wi‑Fi"
 NO_PHONE = "iPhone не подключён"
 PROBE_FAILED = "Нет связи с iPhone"
 BRIDGE_UNAVAILABLE = "Служба Apple недоступна"
@@ -57,6 +67,19 @@ HOME_ACTION_HEIGHT = 44
 HOME_PRIMARY_WIDTH = 156
 HOME_PICK_HEIGHT = 48
 HOME_PICK_WIDTH = 264
+DEVICE_ROW_GAP = 8
+DEVICE_BUTTON_WIDTH = 104
+DEVICE_CONTROL_HEIGHT = 34
+DEVICE_SHORT_CAPTIONS = {
+    NO_PHONE: "Нет iPhone",
+    "iPhone подключён": "iPhone по USB",
+    WIFI_CHECKING: "Проверка Wi‑Fi…",
+    WIFI_UNVERIFIED: "Wi‑Fi не проверен",
+    BRIDGE_UNAVAILABLE: "Сбой службы Apple",
+    PROBE_FAILED: "Нет связи",
+    HELPER_UNAVAILABLE: "Ошибка проверки",
+    WRONG_PHONE: "Другой iPhone",
+}
 POLL_MS = 3000
 
 
@@ -160,23 +183,29 @@ class MainWindow(QMainWindow):
         self.device_row = QWidget(self.controls)
         device_layout = QHBoxLayout(self.device_row)
         device_layout.setContentsMargins(0, 0, 0, 0)
-        device_layout.setSpacing(8)
+        device_layout.setSpacing(DEVICE_ROW_GAP)
+        self.device_row.setFixedWidth(HOME_PICK_WIDTH)
         self.device_chip = QFrame(self.device_row)
         self.device_chip.setObjectName("deviceChip")
-        self.device_chip.setFixedHeight(32)
+        self.device_chip.setFixedSize(HOME_PICK_WIDTH - DEVICE_ROW_GAP - DEVICE_BUTTON_WIDTH, DEVICE_CONTROL_HEIGHT)
         self.device_chip.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         chip_layout = QHBoxLayout(self.device_chip)
-        chip_layout.setContentsMargins(10, 0, 12, 0)
-        chip_layout.setSpacing(7)
+        chip_layout.setContentsMargins(8, 0, 8, 0)
+        chip_layout.setSpacing(6)
         self.device_icon = QLabel(self.device_chip)
         self.device_icon.setFixedSize(16, 16)
         self.connection = label("", "deviceCaption", self.device_chip)
         chip_layout.addWidget(self.device_icon)
-        chip_layout.addWidget(self.connection)
+        self.connection.setMinimumWidth(0)
+        self.connection.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        chip_layout.addWidget(self.connection, 1)
         device_layout.addWidget(self.device_chip)
-        self.wifi_toggle = FlowButton(parent=self.device_row, style="quiet")
+        self.wifi_toggle = QPushButton(self.device_row)
         self.wifi_toggle.setObjectName("wifiTransport")
-        self.wifi_toggle.setFixedSize(102, self.device_chip.height())
+        self.wifi_toggle.setFixedSize(DEVICE_BUTTON_WIDTH, DEVICE_CONTROL_HEIGHT)
+        self.wifi_toggle.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.wifi_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.wifi_toggle.setAutoDefault(False)
         self.wifi_toggle.setCheckable(True)
         self.wifi_toggle.setToolTip(WIFI_HINT)
         self.wifi_toggle.setAccessibleDescription(" ".join(WIFI_HINT.splitlines()))
@@ -313,19 +342,15 @@ class MainWindow(QMainWindow):
         self.wifi_toggle.setText("Wi‑Fi: " + ("…" if self._wifi_requested is not None
                                            else "вкл." if self._wifi_enabled else "выкл."))
         self.wifi_toggle.setAccessibleName("Разрешить подключение по Wi‑Fi")
-        self.wifi_toggle.set_tone("nav" if self._wifi_enabled else "quiet")
         self.device_chip.setToolTip(self.device_details)
-        self.connection.setText(self.device_caption)
-        # Keep both items on the same axis across wired, wireless and pending labels.
         margins = self.device_chip.layout().contentsMargins()
-        icon_and_padding = self.device_icon.width() + self.device_chip.layout().spacing() + margins.left() + margins.right()
-        metrics = self.connection.fontMetrics()
-        chip_text_width = max(metrics.horizontalAdvance(text) for text in
-            (WIFI_READY, WIFI_CHECKING, WIFI_UNVERIFIED, NO_PHONE, PROBE_FAILED, WRONG_PHONE,
-             BRIDGE_UNAVAILABLE, HELPER_UNAVAILABLE,
-             "Поиск iPhone…", "iPhone подключён", "USB не проверяется"))
-        self.device_chip.setFixedWidth(chip_text_width + icon_and_padding + 3)
+        available = (self.device_chip.width() - self.device_icon.width() - self.device_chip.layout().spacing()
+                     - margins.left() - margins.right())
+        caption = DEVICE_SHORT_CAPTIONS.get(self.device_caption, self.device_caption)
+        self.connection.setText(self.connection.fontMetrics().elidedText(caption, Qt.TextElideMode.ElideRight, available))
+        self.connection.setAccessibleName(self.device_caption)
         self.connection.setAccessibleDescription(self.device_details)
+        self.connection.setToolTip(self.device_details)
         self._resize_nav()
         self.account.setEnabled(enabled)
         self.account.setAccessibleName("Выйти из Apple ID" if self.service.team else "Войти в Apple ID")

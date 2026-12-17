@@ -79,22 +79,38 @@ class Session:
         self.events.put({"event": "closed"})
 
     def exchange(self, request, timeout=120):
+        installing = request.get("action") == "install"
         try:
             self.process.stdin.write(json.dumps(request).encode() + b"\n")
             self.process.stdin.flush()
         except (BrokenPipeError, OSError) as exc:
             self.close()
+            if installing:
+                raise usb.InstallOutcomeUnknown() from exc
             raise ValueError("Сеанс прерван. Войдите снова.") from exc
         try:
             event = self.events.get(timeout=timeout)
         except Empty as exc:
             self.close()
+            if installing:
+                raise usb.InstallOutcomeUnknown() from exc
             raise ValueError("Истекло время ожидания ответа Apple.") from exc
+        if installing and (not isinstance(event, dict) or event.get("event") not in
+                           ("installed", "install_failed", "closed", "error")):
+            self.close()
+            raise usb.InstallOutcomeUnknown()
         if event["event"] == "install_failed":
-            raise ValueError(failure_message(event, bool(self.team)))
+            if installing and event.get("install_state") != "not_dispatched":
+                raise usb.InstallOutcomeUnknown()
+            message = failure_message(event, bool(self.team))
+            if installing:
+                message += " " + usb.INSTALL_NOT_DISPATCHED
+            raise ValueError(message)
         if event["event"] in ("closed", "error"):
             signed_in = bool(self.team)
             self.close()
+            if installing:
+                raise usb.InstallOutcomeUnknown()
             raise ValueError(failure_message(event, signed_in))
         if event["event"] == "ready":
             self.team = event["team"]
@@ -140,7 +156,7 @@ class Session:
             req = {"action": "install", "path": str(bundle),
                    **usb.transport_request(udid, route, signed, connected_id)}
             reply = self.exchange(req, 1800)
-            usb.require_confirmed(reply, udid, route, connected_id)
+            usb.require_confirmed(reply, udid, route, connected_id, installing=True)
             expires = expiration(bundle)
         return meta, expires
 

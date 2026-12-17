@@ -103,7 +103,11 @@ async fn run() -> Result<(), Report> {
         let _lock = match signing_lock() {
             Ok(lock) => lock,
             Err(_) => {
-                emit(json!({"event":"install_failed","reason":"busy"}));
+                let mut event = json!({"event":"install_failed","reason":"busy"});
+                if req["action"] == "install" {
+                    event["install_state"] = json!("not_dispatched");
+                }
+                emit(event);
                 continue;
             }
         };
@@ -127,10 +131,10 @@ async fn run() -> Result<(), Report> {
         if req["action"] != "install" {
             break;
         }
-        let udid = req["udid"].as_str().ok_or_report()?;
-        let path = req["path"].as_str().ok_or_report()?;
         // Use the exact same bound Apple mux endpoint for both wired and Wi-Fi installs.
         let result = async {
+            let udid = req["udid"].as_str().ok_or_report()?;
+            let path = req["path"].as_str().ok_or_report()?;
             let route = Route::parse(req["transport"].as_str())?;
             let expected = Identity::read(&req)?;
             let endpoint = Endpoint::open(udid, route, network_phone::requested_id(&req)?).await?;
@@ -148,6 +152,7 @@ async fn run() -> Result<(), Report> {
             Ok(data) => emit(data),
             Err(err) => {
                 let mut event = failure(&err);
+                event["install_state"] = json!(network_phone::install_state(&err));
                 let route_failure = network_phone::reason(&err);
                 if route_failure != "device" {
                     event["reason"] = json!(route_failure);
@@ -214,14 +219,20 @@ async fn main() {
         if flag != "--iphone-bridge" || std::env::args_os().count() != 2 {
             std::process::exit(2);
         }
-        let result = async {
-            let req = receive()?;
-            network_phone::bridge(req).await
-        }.await;
+        let request = receive();
+        let install = request.as_ref().is_ok_and(|value| value["action"] == "install_ipa");
+        let result = match request {
+            Ok(req) => network_phone::bridge(req).await,
+            Err(err) => Err(err),
+        };
         match result {
             Ok(data) => emit(data),
             Err(err) => {
-                emit(json!({"event":"device_error","reason":network_phone::reason(&err)}));
+                let mut event = json!({"event":"device_error","reason":network_phone::reason(&err)});
+                if install {
+                    event["install_state"] = json!(network_phone::install_state(&err));
+                }
+                emit(event);
                 std::process::exit(1);
             }
         }

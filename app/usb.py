@@ -134,10 +134,22 @@ def _valid_udid(value):
     )
 
 
+INSTALL_NOT_DISPATCHED = "Команда установки на iPhone не отправлена."
+
+
+class InstallOutcomeUnknown(ValueError):
+    def __init__(self):
+        super().__init__(
+            "iPhone не подтвердил установку. Приложение уже может быть на iPhone. "
+            "Проверьте его на устройстве, прежде чем повторять."
+        )
+
+
 def _routed_bridge(request, *, timeout=14):
     # Lazy import keeps the existing Apple account wrapper independent of USB discovery at import.
     from .apple import executable
 
+    installing = request.get("action") == "install_ipa"
     try:
         proc = subprocess.run(
             [str(executable()), "--iphone-bridge"],
@@ -148,21 +160,35 @@ def _routed_bridge(request, *, timeout=14):
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except OSError as exc:
+        if installing and not isinstance(exc, (FileNotFoundError, PermissionError)):
+            raise InstallOutcomeUnknown() from exc
         raise DeviceProbeError("helper", TRANSFER_ERRORS["helper"]) from exc
     except subprocess.TimeoutExpired as exc:
+        if installing:
+            raise InstallOutcomeUnknown() from exc
         reason = "probe_timeout" if request.get("action") in ("list", "describe") else "unconfirmed"
         raise DeviceProbeError(reason, TRANSFER_ERRORS[reason]) from exc
     try:
         result = json.loads(proc.stdout)
     except (ValueError, UnicodeError) as exc:
+        if installing:
+            raise InstallOutcomeUnknown() from exc
         raise ValueError("Служба iPhone вернула неполный ответ.") from exc
     if not isinstance(result, dict):
+        if installing:
+            raise InstallOutcomeUnknown()
         raise ValueError("Служба iPhone вернула неполный ответ.")
     if proc.returncode or result.get("event") == "device_error":
+        if installing and (result.get("event") != "device_error"
+                           or result.get("install_state") != "not_dispatched"):
+            raise InstallOutcomeUnknown()
         cause = result.get("reason")
         reason = cause if isinstance(cause, str) and cause in TRANSFER_ERRORS else "device"
         kind = BridgeUnavailable if reason == "bridge" else DeviceProbeError
-        raise kind(reason, TRANSFER_ERRORS[reason])
+        message = TRANSFER_ERRORS[reason]
+        if installing:
+            message += " " + INSTALL_NOT_DISPATCHED
+        raise kind(reason, message)
     return result
 
 
@@ -240,12 +266,14 @@ def transport_request(udid, transport, meta, device_id=None):
     return result
 
 
-def require_confirmed(result, udid, transport, device_id=None):
+def require_confirmed(result, udid, transport, device_id=None, *, installing=False):
     if not isinstance(result, dict) or result.get("event") != "installed" or result.get("confirmed") is not True or (
         result.get("Udid") != udid or result.get("ConnectionType") != transport
         or (device_id is not None and (not valid_mux_id(result.get("MuxDeviceID"))
                                        or result.get("MuxDeviceID") != device_id))
     ):
+        if installing:
+            raise InstallOutcomeUnknown()
         raise ValueError(TRANSFER_ERRORS["unconfirmed"])
 
 
@@ -302,7 +330,7 @@ def device():
 def install(udid, path, meta, *, transport=None, device_id=None):
     route = "USB" if transport is None else transport
     request = {"action": "install_ipa", "path": str(path), **transport_request(udid, route, meta, device_id)}
-    require_confirmed(_routed_bridge(request, timeout=1800), udid, route, device_id)
+    require_confirmed(_routed_bridge(request, timeout=1800), udid, route, device_id, installing=True)
 
 
 def confirm(udid, meta, *, transport=None, device_id=None):

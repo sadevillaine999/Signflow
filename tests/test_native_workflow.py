@@ -40,7 +40,7 @@ def mouse(button):
     QTest.mouseClick(button, Qt.MouseButton.LeftButton)
 
 
-@pytest.mark.parametrize("result", ["verified", "wrong-build", "late-network", "wrong-mux-id"])
+@pytest.mark.parametrize("result", ["verified", "wrong-build", "late-network", "wrong-mux-id", "before-install"])
 def test_real_window_ipa_drop_usb_verify_and_history(native, pump, tmp_path, monkeypatch, result):
     test_file = ipa(tmp_path / "Проект с длинным именем.ipa")
     usb_id, network_id = 61, 93
@@ -75,7 +75,11 @@ def test_real_window_ipa_drop_usb_verify_and_history(native, pump, tmp_path, mon
                 else:
                     # In the late case only a Network advertisement survives
                     # the handoff; don't allow unscoped tools or fallback.
-                    event = {"event": "device_error", "reason": "unconfirmed" if result == "wrong-build" else "disconnected"}
+                    event = {
+                        "event": "device_error",
+                        "reason": "unconfirmed" if result == "wrong-build" else "disconnected",
+                        "install_state": "not_dispatched" if result == "before-install" else "possibly_dispatched",
+                    }
                     code = 1
         return subprocess.CompletedProcess(argv, code, json.dumps(event).encode(), b"")
 
@@ -126,14 +130,17 @@ def test_real_window_ipa_drop_usb_verify_and_history(native, pump, tmp_path, mon
         assert "подтверждена" in window.status.text()
     else:
         assert not rows and window.message_kind == "error"
-        assert ("отключился" if result == "late-network" else "версию") in window.status.text()
+        assert window.status.text() == (
+            usb.TRANSFER_ERRORS["disconnected"] + " " + usb.INSTALL_NOT_DISPATCHED
+            if result == "before-install" else str(usb.InstallOutcomeUnknown())
+        )
 
 
 def test_device_absence_and_bad_ipa_do_not_start_install(native, pump, tmp_path, monkeypatch):
     bridge = Mock(return_value={"event": "device_list", "devices": []})
     monkeypatch.setattr(usb, "_routed_bridge", bridge)
     window = native(monitor_device=True)
-    pump(lambda: window.connection.text() == "iPhone не подключён")
+    pump(lambda: window.connection.text() == "Нет iPhone")
     corrupt = tmp_path / "broken.ipa"
     corrupt.write_bytes(b"not an IPA")
     assert window.select(corrupt)

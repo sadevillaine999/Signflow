@@ -227,6 +227,29 @@ fn install_complete(reply: &Dictionary) -> Result<bool, Report> {
     Ok(reply.get("Status").and_then(Plist::as_string) == Some("Complete"))
 }
 
+#[derive(Debug)]
+struct InstallPossiblyDispatched;
+
+impl std::fmt::Display for InstallPossiblyDispatched {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("install outcome unknown")
+    }
+}
+
+pub fn install_state(error: &Report) -> &'static str {
+    if error.iter_reports().any(|node| {
+        node.downcast_current_context::<InstallPossiblyDispatched>().is_some()
+    }) {
+        "possibly_dispatched"
+    } else {
+        "not_dispatched"
+    }
+}
+
+fn after_install_dispatch<T>(result: Result<T, Report>) -> Result<T, Report> {
+    Ok(result.context(InstallPossiblyDispatched)?)
+}
+
 async fn install_package(
     proxy: &mut InstallationProxyClient,
     remote: &str,
@@ -240,13 +263,16 @@ async fn install_package(
     request.insert("Command".into(), "Install".into());
     request.insert("PackagePath".into(), remote.into());
     request.insert("ClientOptions".into(), Plist::Dictionary(options));
-    send_frame(&mut proxy.idevice, &request, IO_DEADLINE).await?;
-    let status_deadline = Duration::from_secs(120);
-    loop {
-        if install_complete(&read_frame(&mut proxy.idevice, status_deadline).await?)? {
-            return Ok(());
+    // A write failure can follow a partial or even complete Install frame.
+    after_install_dispatch(async {
+        send_frame(&mut proxy.idevice, &request, IO_DEADLINE).await?;
+        let status_deadline = Duration::from_secs(120);
+        loop {
+            if install_complete(&read_frame(&mut proxy.idevice, status_deadline).await?)? {
+                return Ok(());
+            }
         }
-    }
+    }.await)
 }
 
 async fn begin_pinned_session(
@@ -512,7 +538,7 @@ impl Endpoint {
             install_package(&mut proxy, &remote, bundle)
                 .await
                 .context("device install rejected")?;
-            self.confirm(identity).await
+            after_install_dispatch(self.confirm(identity).await)
         }
         .await;
         // Best effort on the already-open channel, no reconnect, and only our unique staging path.
@@ -935,15 +961,12 @@ mod tests {
                 let endpoint = Endpoint::open_at(addr.clone(), "PH-A", Route::Usb, Some(17))
                     .await
                     .unwrap();
-                assert_eq!(
-                    reason(
-                        &endpoint
-                            .install(Path::new("not-opened-synthetic.ipa"), &identity, false)
-                            .await
-                            .unwrap_err()
-                    ),
-                    "disconnected"
-                );
+                let preflight = endpoint
+                    .install(Path::new("not-opened-synthetic.ipa"), &identity, false)
+                    .await
+                    .unwrap_err();
+                assert_eq!(reason(&preflight), "disconnected");
+                assert_eq!(install_state(&preflight), "not_dispatched");
                 assert_eq!(
                     reason(&endpoint.confirm(&identity).await.unwrap_err()),
                     "unconfirmed"
@@ -957,6 +980,30 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn dispatch_frame_followed_by_disconnect_proves_unknown_result() {
+        use tokio::io::duplex;
+        let (client, peer) = duplex(4096);
+        let mut proxy = InstallationProxyClient::new(Idevice::new(Box::new(client), LABEL));
+        let simulation = async move {
+            let mut peer = Idevice::new(Box::new(peer), LABEL);
+            let request = read_frame(&mut peer, Duration::from_secs(2)).await.unwrap();
+            assert_eq!(request["Command"].as_string(), Some("Install"));
+            assert_eq!(request["PackagePath"].as_string(), Some("PublicStaging/synthetic.ipa"));
+            // The one Install was accepted by our synthetic peer. No status is delivered.
+        };
+        let (result, _) = timeout(Duration::from_secs(3), async {
+            tokio::join!(install_package(&mut proxy, "PublicStaging/synthetic.ipa", false), simulation)
+        }).await.unwrap();
+        assert_eq!(install_state(&result.unwrap_err()), "possibly_dispatched");
+
+        // A route loss after Complete during inventory confirmation has the same ambiguity.
+        let result = after_install_dispatch::<()>(Err(report!("device inventory unconfirmed")));
+        let error = result.unwrap_err();
+        assert_eq!(reason(&error), "unconfirmed");
+        assert_eq!(install_state(&error), "possibly_dispatched");
     }
 
     #[test]

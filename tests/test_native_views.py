@@ -175,9 +175,9 @@ def test_device_chip_is_passive_and_no_hero_copy_remains(native, pump, monkeypat
     monkeypatch.setattr(usb, "device", probe)
     window = native(monitor_device=True)
     window.resize(*dimensions)
-    pump(lambda: window.connection.text() == "iPhone не подключён")
+    pump(lambda: window.connection.text() == "Нет iPhone")
     assert window.windowTitle() == "Signflow"
-    assert window.connection.isVisible() and window.device_chip.height() == 32
+    assert window.connection.isVisible() and window.device_chip.height() == 34
     assert window.device_chip.focusPolicy() == Qt.FocusPolicy.NoFocus
     assert not window.device_icon.pixmap().isNull()
     assert window.device_chip.toolTip() == CONNECT_HINT
@@ -199,6 +199,9 @@ def test_device_chip_is_passive_and_no_hero_copy_remains(native, pump, monkeypat
     row = window.device_row
     row_pos = row.mapTo(window, QPoint(0, 0))
     assert abs(row_pos.x() + row.width() / 2 - window.width() / 2) <= 2
+    assert row.width() == window.primary.width() == 264
+    assert row_pos.x() == action_pos.x()
+    assert window.device_chip.width() + 8 + window.wifi_toggle.width() == 264
     assert window.wifi_toggle.height() == chip.height()
     assert window.wifi_toggle.mapTo(window, QPoint(0, 0)).y() == chip_pos.y()
     assert not window.wifi_toggle.isChecked()
@@ -206,14 +209,14 @@ def test_device_chip_is_passive_and_no_hero_copy_remains(native, pump, monkeypat
 
     result[0] = phone
     window.poll_timer.start(0)
-    pump(lambda: window.connection.text() == "iPhone подключён")
+    pump(lambda: window.connection.text() == "iPhone по USB")
     assert window.device_chip.property("ready") is True
     assert window.device_chip.toolTip() == "По USB · iOS 19.2"
     assert window.selection.isHidden() and window.status.isHidden()
 
     result[0] = ValueError("Разблокируйте iPhone, затем подтвердите доверие.")
     window.poll_timer.start(0)
-    pump(lambda: window.connection.text() == "Нет связи с iPhone")
+    pump(lambda: window.connection.text() == "Нет связи")
     assert window.device_chip.property("ready") is False
     assert window.device_chip.toolTip() == str(result[0])
     assert window.status.isHidden()

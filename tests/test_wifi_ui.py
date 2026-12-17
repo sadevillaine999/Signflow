@@ -4,7 +4,9 @@ from unittest.mock import Mock
 
 import pytest
 from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QAccessible
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QPushButton
 
 from app.quick import Installer
 from test_native_workflow import PHONE, ipa
@@ -45,6 +47,15 @@ def test_native_wifi_opt_in_stale_offline_and_verified_install_dispatch(native, 
     assert window.device_chip.toolTip() == "По USB · iOS 19.2"
     assert window.wifi_toggle.text() == "Wi‑Fi: выкл."
     assert not window.wifi_toggle.isChecked()
+    button = window.wifi_toggle
+    assert isinstance(button, QPushButton) and button.isCheckable()
+    assert button.focusPolicy() == Qt.FocusPolicy.StrongFocus
+    assert QAccessible.queryAccessibleInterface(button).state().checkable
+    resting = button.grab().toImage().pixelColor(10, 17)
+    QTest.mousePress(button, Qt.MouseButton.LeftButton)
+    assert button.isDown() and button.grab().toImage().pixelColor(10, 17) != resting
+    QTest.mouseRelease(button, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, QPoint(-3, -3))
+    assert not button.isChecked() and not controller.set_requests
     assert "Применить" in window.wifi_toggle.toolTip()
     assert "одной сети" in window.wifi_toggle.toolTip()
 
@@ -61,7 +72,9 @@ def test_native_wifi_opt_in_stale_offline_and_verified_install_dispatch(native, 
     assert controller.set_requests == [True]
     assert window.wifi_toggle.hasFocus()
     assert window.wifi_toggle.isChecked() and window.wifi_toggle.text() == "Wi‑Fi: вкл."
-    assert window.connection.text() == "iPhone подключён по Wi‑Fi"
+    assert window.connection.text() == "iPhone по Wi‑Fi"
+    assert QAccessible.queryAccessibleInterface(button).state().checked
+    assert button.grab().toImage().pixelColor(10, 17) != resting
     assert window.device_chip.toolTip() == "По Wi‑Fi · iOS 19.2"
     assert window.device_chip.property("ready") is True
     assert window.primary.isEnabled()
@@ -69,6 +82,7 @@ def test_native_wifi_opt_in_stale_offline_and_verified_install_dispatch(native, 
     # Real click on Install, with explicit fake service: the exact verified object is sent.
     click(window.primary)
     assert not window.wifi_toggle.isEnabled()
+    assert QAccessible.queryAccessibleInterface(button).state().disabled
     pump(lambda: window.confirmed and not window.busy)
     controller.plan.assert_called_once_with(source, NETWORK, None)
     controller.execute.assert_called_once_with(controller.plan.return_value, None)
@@ -87,7 +101,7 @@ def test_native_wifi_opt_in_stale_offline_and_verified_install_dispatch(native, 
     controller.probe.return_value = NETWORK
     click(window.wifi_toggle)
     assert not window.primary.isEnabled()
-    pump(lambda: window.connection.text() == "iPhone не подключён" and not window._probing)
+    pump(lambda: window.connection.text() == "Нет iPhone" and not window._probing)
     assert controller.set_requests == [True, False]
     assert not window.wifi_toggle.isChecked() and not window.primary.isEnabled()
     assert controller.execute.call_count == 1
@@ -118,7 +132,7 @@ def test_old_inflight_probe_cannot_restore_ready_during_wifi_change(native, pump
         assert window.busy and window.phone is None and window.device_caption == "Поиск iPhone…"
     finally:
         release.set()
-    pump(lambda: controller.probe.call_count >= 2 and window.connection.text() == "iPhone не подключён")
+    pump(lambda: controller.probe.call_count >= 2 and window.connection.text() == "Нет iPhone")
     assert window.phone is None and window.device_chip.property("ready") is False
     assert controller.set_requests == [True]
     controller.execute.assert_not_called()
@@ -155,13 +169,13 @@ def test_bridge_and_helper_faults_are_not_empty_device_lists(native, pump, tmp_p
         controller.probe.side_effect = failure
         controller.probe.return_value = None
         window.poll_timer.start(0)
-        pump(lambda: window.connection.text() == caption)
+        pump(lambda: window.connection.accessibleName() == caption)
         assert window.phone is None and not window.primary.isEnabled()
         assert window.device_chip.property("ready") is False
         assert window._wifi.deadline is None
         assert row.width() == width
         assert abs(row.mapTo(window, QPoint()).x() + row.width() / 2 - window.width() / 2) <= 2
-        assert window.connection.width() >= window.connection.fontMetrics().horizontalAdvance(caption)
+        assert window.connection.width() >= window.connection.fontMetrics().horizontalAdvance(window.connection.text())
         if hint:
             assert window.device_chip.toolTip() == hint
             assert window.primary.toolTip() == hint

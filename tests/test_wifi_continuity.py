@@ -25,7 +25,7 @@ def observed(window, controller, clock, pump, phone, *, after=3.0):
     window._probe()
     pump(lambda: controller.probe.call_count > before and not window._probing)
     window.poll_timer.stop()
-    return window.connection.text()
+    return window.connection.accessibleName()
 
 
 def connected(native, pump, tmp_path):
@@ -72,7 +72,7 @@ def test_no_fresh_proof_for_direct_install_or_reinstall_until_new_observation(na
     window.start_install()
     controller.plan.assert_not_called()
     window._expire_wifi()
-    assert window.connection.text() == WIFI_UNVERIFIED and not window.primary.isEnabled()
+    assert window.connection.accessibleName() == WIFI_UNVERIFIED and not window.primary.isEnabled()
     assert window.phone is None
     assert observed(window, controller, clock, pump, WIRELESS) == WIFI_UNVERIFIED
     assert observed(window, controller, clock, pump, WIRELESS) == WIFI_READY
@@ -106,7 +106,7 @@ def test_wrong_phone_and_old_generation_cannot_replace_the_target(native, pump, 
     completed = Future()
     completed.set_result(WIRELESS)
     window._probed(completed, old)
-    assert window.phone == PHONE and window.connection.text() == "iPhone подключён"
+    assert window.phone == PHONE and window.connection.text() == "iPhone по USB"
 
     # A callback delivered after close is ignored and cannot rearm the timers.
     old = window._probe_ticket = object()
@@ -151,5 +151,5 @@ def test_inflight_wifi_check_keeps_badge_but_disables_install(native, pump, tmp_
     finally:
         release.set()
     pump(lambda: not window._probing)
-    assert window.connection.text() == WIFI_CHECKING
+    assert window.connection.accessibleName() == WIFI_CHECKING
     assert window.phone is None and not window.primary.isEnabled()
