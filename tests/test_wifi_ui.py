@@ -154,6 +154,14 @@ def test_bridge_and_helper_faults_are_not_empty_device_lists(native, pump, tmp_p
         controller.probe.return_value = NETWORK
         click(window.wifi_toggle)
         pump(lambda: window.phone == NETWORK and window.wifi_toggle.isChecked())
+    chip, icon, caption_widget = window.device_chip, window.device_icon, window.connection
+    assert (chip.width(), window.wifi_toggle.width(), window.device_row.width()) == (148, 108, 264)
+    if wifi:
+        assert caption_widget.text() == "iPhone по Wi‑Fi"
+    assert caption_widget.x() - icon.x() - icon.width() == 6
+    assert abs(icon.x() + caption_widget.x() + caption_widget.width() - chip.width()) <= 2
+    assert abs(2 * icon.y() + icon.height() - chip.height()) <= 1
+    assert abs(2 * caption_widget.y() + caption_widget.height() - chip.height()) <= 1
     assert window.select(ipa(tmp_path / "bridge-test.ipa"))
     pump(lambda: not window.busy and window.primary.isEnabled())
     row = window.device_row

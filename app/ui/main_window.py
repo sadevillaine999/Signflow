@@ -32,15 +32,26 @@ QLabel#deviceCaption { color: #e8f0f8; font-size: 12px; font-weight: 600; }
 QFrame#deviceChip[ready="true"] QLabel#deviceCaption { color: #d7f0e9; }
 QFrame#deviceChip[ready="true"][link="wifi"] QLabel#deviceCaption { color: #d9edff; }
 QPushButton#wifiTransport {
-    color: #f0f7ff; background: #355977; border: 2px solid #6e91b0;
-    border-radius: 7px; font-size: 13px; font-weight: 600;
+    color: #e9f4fd;
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #30495f, stop:1 #233a50);
+    border: 1px solid #6b879f; border-bottom: 2px solid #142b40;
+    border-radius: 6px; font-size: 13px; font-weight: 600;
+    padding-top: 1px;
 }
-QPushButton#wifiTransport:hover { background: #416c90; }
-QPushButton#wifiTransport:checked { background: #236994; border-color: #80badb; }
-QPushButton#wifiTransport:checked:hover { background: #2b79a5; }
-QPushButton#wifiTransport:pressed, QPushButton#wifiTransport:checked:pressed { background: #224662; }
+QPushButton#wifiTransport:hover {
+    background: #38536a; border-color: #8ca9bf; border-bottom-color: #1a344a;
+}
+QPushButton#wifiTransport:checked {
+    color: #e3f6ff; background: #263f56; border-color: #91c8e9; border-bottom-color: #5382a3;
+}
+QPushButton#wifiTransport:checked:hover { background: #354f67; }
+QPushButton#wifiTransport:pressed, QPushButton#wifiTransport:checked:pressed {
+    background: #1b2f43; padding-top: 2px;
+}
 QPushButton#wifiTransport:focus { border-color: #e1f3ff; }
-QPushButton#wifiTransport:disabled { color: #9cb1c3; background: #253b50; border-color: #445e75; }
+QPushButton#wifiTransport:disabled {
+    color: #9cb1c3; background: #253b50; border-color: #445e75; border-bottom-color: #263b51;
+}
 QFrame#fileSummary { background-color: #172d44; border: 1px solid #45627e; border-radius: 13px; }
 QLabel#fileSelection { color: #f0f6fc; font-size: 14px; font-weight: 600; }
 QLabel#fileInfo { color: #c3d6e7; font-size: 12px; }
@@ -68,7 +79,8 @@ HOME_PRIMARY_WIDTH = 156
 HOME_PICK_HEIGHT = 48
 HOME_PICK_WIDTH = 264
 DEVICE_ROW_GAP = 8
-DEVICE_BUTTON_WIDTH = 104
+DEVICE_BUTTON_WIDTH = 108
+DEVICE_CAPTION_GAP = 6
 DEVICE_CONTROL_HEIGHT = 34
 DEVICE_SHORT_CAPTIONS = {
     NO_PHONE: "Нет iPhone",
@@ -190,15 +202,16 @@ class MainWindow(QMainWindow):
         self.device_chip.setFixedSize(HOME_PICK_WIDTH - DEVICE_ROW_GAP - DEVICE_BUTTON_WIDTH, DEVICE_CONTROL_HEIGHT)
         self.device_chip.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         chip_layout = QHBoxLayout(self.device_chip)
-        chip_layout.setContentsMargins(8, 0, 8, 0)
-        chip_layout.setSpacing(6)
+        chip_layout.setContentsMargins(6, 0, 6, 0)
+        chip_layout.setSpacing(0)
+        chip_layout.addStretch(1)
         self.device_icon = QLabel(self.device_chip)
         self.device_icon.setFixedSize(16, 16)
         self.connection = label("", "deviceCaption", self.device_chip)
-        chip_layout.addWidget(self.device_icon)
-        self.connection.setMinimumWidth(0)
-        self.connection.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        chip_layout.addWidget(self.connection, 1)
+        chip_layout.addWidget(self.device_icon, alignment=Qt.AlignmentFlag.AlignVCenter)
+        chip_layout.addSpacing(DEVICE_CAPTION_GAP)
+        chip_layout.addWidget(self.connection, alignment=Qt.AlignmentFlag.AlignVCenter)
+        chip_layout.addStretch(1)
         device_layout.addWidget(self.device_chip)
         self.wifi_toggle = QPushButton(self.device_row)
         self.wifi_toggle.setObjectName("wifiTransport")
@@ -344,10 +357,13 @@ class MainWindow(QMainWindow):
         self.wifi_toggle.setAccessibleName("Разрешить подключение по Wi‑Fi")
         self.device_chip.setToolTip(self.device_details)
         margins = self.device_chip.layout().contentsMargins()
-        available = (self.device_chip.width() - self.device_icon.width() - self.device_chip.layout().spacing()
+        available = (self.device_chip.width() - self.device_icon.width() - DEVICE_CAPTION_GAP
                      - margins.left() - margins.right())
         caption = DEVICE_SHORT_CAPTIONS.get(self.device_caption, self.device_caption)
-        self.connection.setText(self.connection.fontMetrics().elidedText(caption, Qt.TextElideMode.ElideRight, available))
+        metrics = self.connection.fontMetrics()
+        text = metrics.elidedText(caption, Qt.TextElideMode.ElideRight, available)
+        self.connection.setFixedWidth(metrics.horizontalAdvance(text))
+        self.connection.setText(text)
         self.connection.setAccessibleName(self.device_caption)
         self.connection.setAccessibleDescription(self.device_details)
         self.connection.setToolTip(self.device_details)
