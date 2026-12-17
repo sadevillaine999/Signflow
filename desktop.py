@@ -69,6 +69,34 @@ def self_check(output: Path):
                     "library_state": "empty", "history_embedded": True,
                     "render_size": [capture.width(), capture.height()],
                 }
+                window._settings()
+                settings = window.settings
+                if settings is None:
+                    raise RuntimeError("The Settings page did not open.")
+                if settings.busy:
+                    settings.busy_changed.connect(
+                        lambda busy: QTimer.singleShot(0, lambda: record_settings(report)) if not busy else None
+                    )
+                else:
+                    record_settings(report)
+            except Exception:
+                window.jobs.close()
+                app.exit(1)
+
+        def record_settings(report):
+            try:
+                settings = window.settings
+                capture = settings.sheet.grab()
+                if (capture.isNull() or window.pages.currentWidget() is not settings
+                        or settings.isWindow() or settings.window() is not window
+                        or settings.tree.rowCount() != 0
+                        or any(w.isVisible() and w is not window for w in app.topLevelWidgets())
+                        or window.primary.height() != window.settings_button.height()
+                        or window.replace.height() != window.settings_button.height()):
+                    raise RuntimeError("The embedded Settings page or Home button size is wrong.")
+                window.navigate_home()
+                report.update(settings_embedded=True, settings_render_size=[capture.width(), capture.height()],
+                              home_button_height=window.primary.height())
                 with output.open("x", encoding="utf-8") as file:
                     json.dump(report, file, ensure_ascii=False, indent=2)
             except Exception:

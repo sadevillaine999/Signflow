@@ -9,7 +9,7 @@ import unicodedata
 from PySide6.QtCore import QPointF, QRect, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QAbstractItemView, QBoxLayout, QFrame, QHBoxLayout, QHeaderView,
+    QAbstractItemView, QBoxLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
     QMessageBox, QPushButton, QScrollArea, QStyle,
     QStyledItemDelegate, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
@@ -302,6 +302,7 @@ class _Ledger(QTableWidget):
         self.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Fixed)
         self.verticalHeader().setDefaultSectionSize(50)
         self.horizontalHeader().setFixedHeight(34)
+        self.horizontalHeader().setToolTip("Даты указаны в UTC.")
         for col, width in enumerate((0, 144, 84, 89, 113)):
             self.horizontalHeader().setSectionResizeMode(
                 col, QHeaderView.ResizeMode.Fixed if col else QHeaderView.ResizeMode.Stretch)
@@ -353,6 +354,8 @@ class _Ledger(QTableWidget):
                         cell.setData(Qt.ItemDataRole.AccessibleTextRole, ", ".join((
                             item.name, state, "выдан " + fields[2], "истекает " + fields[3],
                             "серийный номер " + fields[4])))
+                    if col in (2, 3) and value != "—":
+                        cell.setToolTip(f"{value} (UTC)")
                     self.setItem(row, col, cell)
         self.setFixedHeight(self.horizontalHeader().height() + 50 * min(len(records), 4))
         self.scrollToTop()
@@ -401,22 +404,20 @@ class CertificatePage(QWidget):
         self.content.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.scroll.setWidget(self.content)
 
-        head = QHBoxLayout()
+        self.toolbar = QGridLayout()
+        self.toolbar.setColumnStretch(0, 1)
+        self.toolbar.setVerticalSpacing(6)
         self.heading = label("Сертификаты", "certPageTitle", wrap=True)
-        head.addWidget(self.heading, 1)
+        self.toolbar.addWidget(self.heading, 0, 0)
         self.back = FlowButton(parent=self.sheet, style="clear", icon="close")
         self.back.setAccessibleName("Закрыть сертификаты")
         self.back.setToolTip("Закрыть")
         self.back.clicked.connect(self._go_back)
-        head.addWidget(self.back, alignment=Qt.AlignmentFlag.AlignTop)
-        outer.addLayout(head)
-
-        tools = QHBoxLayout()
-        tools.addWidget(label("Сертификаты команды Apple и готовность к подписи на этом ПК.",
-                              "certDetail", wrap=True), 1)
-        self.refresh = self._button("Обновить список", self._ask_list)
-        tools.addWidget(self.refresh, alignment=Qt.AlignmentFlag.AlignVCenter)
-        outer.addLayout(tools)
+        self.toolbar.addWidget(self.back, 0, 2, Qt.AlignmentFlag.AlignTop)
+        self.refresh = self._button("Обновить список", self._ask_list, parent=self.sheet)
+        self.toolbar.addWidget(self.refresh, 0, 1, Qt.AlignmentFlag.AlignRight)
+        self._stack_refresh = False
+        outer.addLayout(self.toolbar)
         outer.addWidget(self.scroll, 1)
 
         col = QVBoxLayout(self.content)
@@ -461,17 +462,21 @@ class CertificatePage(QWidget):
         self.empty = label("У команды пока нет сертификатов разработки.", "certDetail", wrap=True)
         self.empty.setContentsMargins(14, 6, 14, 15)
         ledger.addWidget(self.empty)
-        col.addWidget(self.ledger)
 
-        self.actions = QBoxLayout(QBoxLayout.Direction.LeftToRight)
+        self.action_strip = QFrame(self.ledger)
+        self.action_strip.setAccessibleName("Действия с выбранным сертификатом")
+        self.actions = QBoxLayout(QBoxLayout.Direction.LeftToRight, self.action_strip)
+        self.actions.setContentsMargins(13, 9, 13, 10)
         self.actions.setSpacing(9)
         self.explanation = label("", "certFootnote", wrap=True)
-        self.explanation.setTextInteractionFlags(Qt.TextInteractionFlag.NoTextInteraction)
+        self.explanation.setToolTip("Даты указаны в UTC.")
         self.actions.addWidget(self.explanation, 1)
-        self.revoke = self._button("Отозвать…", lambda: self._start_confirmation("revoke"), destructive=True)
+        self.revoke = self._button("Отозвать", lambda: self._start_confirmation("revoke"),
+                                   destructive=True, parent=self.action_strip)
         self.revoke.setAccessibleName("Отозвать выбранный сертификат")
         self.actions.addWidget(self.revoke, 0, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight)
-        col.addLayout(self.actions)
+        ledger.addWidget(self.action_strip)
+        col.addWidget(self.ledger)
 
         self.clear = self._button("Сбросить ожидание выпуска…", lambda: self._start_confirmation("clear"))
         col.addWidget(self.clear, 0, Qt.AlignmentFlag.AlignLeft)
@@ -508,12 +513,13 @@ class CertificatePage(QWidget):
         self._banner("initial", "Статус подписи не проверен",
                      "Обновите список, чтобы получить данные от Apple.")
 
-    def _button(self, title, callback, *, destructive=False):
+    def _button(self, title, callback, *, destructive=False, parent=None):
+        parent = self.content if parent is None else parent
         if destructive:
-            button = QPushButton(title, self.content)
+            button = QPushButton(title, parent)
             button.setProperty("destructive", True)
         else:
-            button = FlowButton(title, self.content, style="outline")
+            button = FlowButton(title, parent, style="outline")
             button.setMinimumWidth(button.fontMetrics().horizontalAdvance(title) + 24)
         button.setMinimumHeight(38)
         button.setAutoDefault(False)
@@ -526,6 +532,14 @@ class CertificatePage(QWidget):
         super().resizeEvent(event)
         width, height = min(850, self.width()), min(790, self.height())
         self.sheet.setGeometry((self.width() - width) // 2, (self.height() - height) // 2, width, height)
+        stack_refresh = width < 454
+        if stack_refresh != self._stack_refresh:
+            self._stack_refresh = stack_refresh
+            self.toolbar.removeWidget(self.refresh)
+            if stack_refresh:
+                self.toolbar.addWidget(self.refresh, 1, 0, 1, 3, Qt.AlignmentFlag.AlignRight)
+            else:
+                self.toolbar.addWidget(self.refresh, 0, 1, Qt.AlignmentFlag.AlignRight)
         compact = width < 505
         self.actions.setDirection(QBoxLayout.Direction.TopToBottom if compact else QBoxLayout.Direction.LeftToRight)
         confirm_narrow = width < 410
@@ -638,15 +652,15 @@ class CertificatePage(QWidget):
         choice = self._selected()
         if choice:
             _, item = choice
-            details = f"Выдан {date(item.issued)}  ·  Истекает {date(item.expires)}  ·  № {item.display_serial}"
+            details = (f"{item.name}  ·  № {item.display_serial}\n"
+                       f"Выдан {date(item.issued)}  ·  Истекает {date(item.expires)}")
             if not self._revocable(item):
                 details += ("\nApple не вернула серийный номер." if not item.serial else
                             "\nЗапись не уникальна. Сверьте её в кабинете Apple Developer перед отзывом.")
         else:
-            details = "Даты в UTC. Для отзыва выберите сертификат в списке."
+            details = ""
         self.explanation.setText(details)
-        self.explanation.setVisible(ready and bool(self._items))
-        self.revoke.setVisible(ready and bool(self._items))
+        self.action_strip.setVisible(choice is not None)
         self.revoke.setEnabled(bool(choice and self._revocable(choice[1]) and not self._confirmation))
 
     def _start_confirmation(self, action):

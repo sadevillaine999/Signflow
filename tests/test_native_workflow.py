@@ -245,14 +245,17 @@ def test_native_advanced_catalog_and_embedded_certificate_request(native, qapp, 
     monkeypatch.setattr("app.desktop.QFileDialog.getOpenFileName", lambda *args: (str(source), ""))
     mouse(window.settings_button)
     settings = window.settings
-    assert isinstance(settings, Window) and "Signflow" in settings.windowTitle()
+    assert isinstance(settings, Window) and window.pages.currentWidget() is settings
+    assert settings.window() is window and not settings.isWindow()
+    assert window.windowTitle() == "Signflow"
     pump(lambda: not settings.busy)
     mouse(settings.add_ipa)
     pump(lambda: not settings.busy)
     assert settings.tree.rowCount() == 1
     assert settings.selected()[0] == window.service.catalog.builds()[0].id
     assert not settings.sign_button.isEnabled() and not settings.export_button.isEnabled()
-    settings.reject()
+    mouse(settings.close_btn)
+    assert window.pages.currentWidget() is window.home_page
 
     session = Mock(team="test-team")
     session.certificates.return_value = {

@@ -141,12 +141,13 @@ class MainWindow(QMainWindow):
         actions = QHBoxLayout()
         actions.setSpacing(8)
         actions.addStretch(1)
-        self.primary = FlowButton("Выбрать IPA", self, style="primary", roundness=24)
-        self.primary.setMinimumSize(195, 47)
+        self.primary = FlowButton("Выбрать IPA", self, style="primary")
+        self.primary.setFixedHeight(self.settings_button.height())
         self.primary.clicked.connect(self._primary)
         actions.addWidget(self.primary)
         self.replace = FlowButton("Заменить IPA", self, style="quiet")
-        self.replace.setMinimumWidth(112)
+        self.replace.setFixedHeight(self.settings_button.height())
+        self.replace.setMinimumWidth(max(112, self.replace.fontMetrics().horizontalAdvance(self.replace.text()) + 26))
         self.replace.clicked.connect(self.pick)
         actions.addWidget(self.replace, alignment=Qt.AlignmentFlag.AlignVCenter)
         actions.addStretch(1)
@@ -162,7 +163,7 @@ class MainWindow(QMainWindow):
 
     @property
     def busy(self):
-        return bool(self.operation)
+        return bool(self.operation or self.settings is not None and self.settings.busy)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -213,7 +214,9 @@ class MainWindow(QMainWindow):
         self.account.setToolTip(self.service.account or "Использовать Apple ID для подписи")
         self.cert.setVisible(bool(self.service.team))
         self.cert.setEnabled(enabled)
-        self.settings_button.setEnabled(enabled)
+        self.settings_button.setEnabled(enabled or (
+            self.settings is not None and self.settings.busy and not self._closing
+        ))
         self.history_button.setEnabled(self.catalog_loaded and self.operation != "login" and not self._closing)
 
         self._show_file("Отпустите IPA" if self.receiving and enabled else self.path.name if self.path else "")
@@ -222,6 +225,7 @@ class MainWindow(QMainWindow):
         self.status.setVisible(bool(self.message))
         install = self.path is not None and not self.confirmed
         self.primary.setText("Установить на iPhone" if install else ("Выбрать другой IPA" if self.confirmed else "Выбрать IPA"))
+        self.primary.setMinimumWidth(max(112, self.primary.fontMetrics().horizontalAdvance(self.primary.text()) + 28))
         self.primary.setEnabled(enabled and (not install or bool(self.phone)))
         self.primary.setToolTip(
             self.device_details if install and not self.phone
@@ -304,6 +308,9 @@ class MainWindow(QMainWindow):
     def pick(self):
         if self.busy or not self.catalog_loaded or self._closing:
             return
+        if self.settings is not None and self.pages.currentWidget() is self.settings:
+            self.settings.add("ipa")
+            return
         name, _ = QFileDialog.getOpenFileName(self, "Signflow · Выбрать IPA", "", "Приложения iOS (*.ipa)")
         if name:
             self.select(Path(name))
@@ -337,8 +344,14 @@ class MainWindow(QMainWindow):
         if path and self.select(path):
             event.acceptProposedAction()
         else:
-            self._status("Перетащите один локальный файл IPA.", "error")
+            if not self.busy and self.catalog_loaded and not self._closing:
+                self._clear_selection()
+                self._status("Перетащите один локальный файл IPA.", "error")
             event.ignore()
+
+    def _clear_selection(self):
+        self.path = self.metadata = None
+        self.confirmed = False
 
     def select(self, path):
         if self.busy or self._closing or not self.catalog_loaded:
@@ -351,6 +364,7 @@ class MainWindow(QMainWindow):
             try:
                 meta = future.result()
             except Exception as exc:
+                self._clear_selection()
                 self._finish(error_message(exc, "Не удалось прочитать IPA. Выберите другой файл."), "error")
                 return
             self.path, self.metadata, self.confirmed = path, meta, False
@@ -420,6 +434,7 @@ class MainWindow(QMainWindow):
         self.pages.setCurrentWidget(page)
         self.page_escape.setEnabled(page is not self.home_page)
         self.history_button.set_tone("ink" if page is self.library else "nav")
+        self.settings_button.set_tone("ink" if page is self.settings else "nav")
         self.cert.set_tone("ink" if page is self.certificate_page else "quiet")
 
     def navigate_home(self):
@@ -427,6 +442,8 @@ class MainWindow(QMainWindow):
         self._switch_page(self.home_page)
         if previous is self.library:
             self.history_button.setFocus(Qt.FocusReason.OtherFocusReason)
+        elif previous is self.settings:
+            self.settings_button.setFocus(Qt.FocusReason.OtherFocusReason)
         elif previous is self.certificate_page and self.cert.isVisible():
             self.cert.setFocus(Qt.FocusReason.OtherFocusReason)
 
@@ -435,6 +452,8 @@ class MainWindow(QMainWindow):
         if current is self.library:
             self.library.escape()
         elif current is self.certificate_page and not self.certificate_page.escape():
+            self.navigate_home()
+        elif current is self.settings and not self.settings.escape():
             self.navigate_home()
 
     def _open_certificates(self):
@@ -492,19 +511,15 @@ class MainWindow(QMainWindow):
         self.jobs.run(work, received)
 
     def _settings(self):
-        if self.busy or not self.catalog_loaded:
+        if self.operation or not self.catalog_loaded or self._closing:
             return
-        if self.settings is not None:
-            self.settings.raise_()
-            return
-        self.settings = Window(self, self.service.catalog, self.jobs)
-        self.settings.finished.connect(self._settings_closed)
-        self.settings.open()
-
-    def _settings_closed(self, result):
-        dialog, self.settings = self.settings, None
-        if dialog is not None:
-            dialog.deleteLater()
+        if self.settings is None:
+            self.settings = Window(self.pages, self.service.catalog, self.jobs)
+            self.settings.back_requested.connect(self.navigate_home)
+            self.settings.busy_changed.connect(lambda _: self._render())
+            self.pages.addWidget(self.settings)
+        self._switch_page(self.settings)
+        self.settings.present()
 
     def _history(self):
         if not self.catalog_loaded or self.operation == "login" or self._closing:
@@ -596,8 +611,11 @@ class MainWindow(QMainWindow):
         event.ignore()
         if self._closing:
             return
-        if self.busy or self.settings is not None and self.settings.busy:
-            self._status("Дождитесь окончания операции, прежде чем закрыть Signflow.")
+        if self.busy:
+            if self.settings is not None and self.pages.currentWidget() is self.settings:
+                self.settings.show_wait()
+            else:
+                self._status("Дождитесь окончания операции, прежде чем закрыть Signflow.")
             return
         self._closing = True
         self.poll_timer.stop()

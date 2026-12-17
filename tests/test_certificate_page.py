@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 from PySide6.QtCore import QItemSelectionModel, QPoint, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QStackedWidget, QWidget
+from PySide6.QtWidgets import QApplication, QLabel, QStackedWidget, QWidget
 
 from app.certificates import CertificatePage, date
 
@@ -70,6 +70,12 @@ def test_embedded_inventory_and_input(embedded, qapp):
     assert not page.clear.isVisible()
     assert [page.rows.item(i, 1).text() for i in range(3)] == ["Действует", "Истёк", "Ещё не действует"]
     assert page.rows.item(0, 4).text() == "…1190B7C4"
+    assert page.rows.item(0, 2).toolTip().endswith("(UTC)")
+    visible_copy = " ".join(x.text() for x in page.findChildren(QLabel) if x.isVisible())
+    assert "готовность к подписи" not in visible_copy
+    assert "Для отзыва выберите" not in visible_copy
+    assert page.action_strip.isHidden() and not page.revoke.isVisible()
+    assert page.scroll.y() - page.back.geometry().bottom() <= 15
     header = page.rows.horizontalHeader().viewport().grab().toImage()
     assert header.pixelColor(2, 8).name() == "#eaf0f6"
     assert not page.revoke.isEnabled()
@@ -79,6 +85,9 @@ def test_embedded_inventory_and_input(embedded, qapp):
         QTest.keyClick(page.rows, Qt.Key.Key_Space)
     qapp.processEvents()
     assert page.rows.currentRow() in (0, 1) and page.revoke.isEnabled()
+    assert page.action_strip.isVisible() and page.action_strip.parentWidget() is page.ledger
+    assert page.action_strip.geometry().top() == page.rows.geometry().bottom() + 1
+    assert page.rows.item(page.rows.currentRow(), 0).text() in page.explanation.text()
     QTest.keyClick(page.rows, Qt.Key.Key_Tab)
     assert page.revoke.hasFocus()
     QTest.keyClick(page.revoke, Qt.Key.Key_Space)
@@ -93,6 +102,10 @@ def test_revoke_is_a_second_action_and_exact_selection(embedded):
     observed = []
     page.action_requested.connect(lambda *args: observed.append(args))
     page.set_data(payload())
+    page.rows.selectRow(0)
+    assert page.revoke.isVisible()
+    page.rows.clearSelection()
+    assert not page.revoke.isVisible()
     page.rows.selectRow(0)
     click(page.revoke)
     assert page.confirmation.isVisible() and observed == []
@@ -284,6 +297,7 @@ def test_main_window_jobs_keep_one_page_and_do_not_confuse_refresh_with_revoke(n
     capture("signflow-main-certificate-light.png")
     assert {widget for widget in qapp.topLevelWidgets() if widget.isVisible()} == top_before
     page.rows.selectRow(0)
+    capture("signflow-main-certificate-light-selected-row.png")
     click(page.revoke)
     session.revoke_certificate.assert_not_called()
     capture("signflow-main-certificate-light-confirm.png")

@@ -58,7 +58,7 @@ def native(qapp, pump, tmp_path):
         window.navigate_home()
         if window.settings:
             pump(lambda: not window.settings.busy)
-            window.settings.reject()
+            window.navigate_home()
         pump(lambda: not window.busy)
         window.close()
         pump(lambda: window._exit_ready)
