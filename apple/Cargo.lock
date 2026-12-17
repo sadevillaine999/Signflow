@@ -1461,10 +1461,13 @@ version = "0.1.0"
 dependencies = [
  "idevice",
  "isideload",
+ "plist",
+ "rcgen",
  "rootcause",
  "rustls",
  "serde_json",
  "tokio",
+ "tokio-rustls",
 ]
 
 [[package]]

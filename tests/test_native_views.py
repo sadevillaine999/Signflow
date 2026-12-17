@@ -164,7 +164,7 @@ def test_device_chip_is_passive_and_no_hero_copy_remains(native, pump, monkeypat
     from app import usb
     from app.ui.main_window import CONNECT_HINT
 
-    phone = {"Udid": "visual-test-only", "ProductVersion": "19.2"}
+    phone = {"Udid": "visual-test-only", "ProductVersion": "19.2", "ConnectionType": "USB"}
     result = [None]
 
     def probe():
@@ -194,7 +194,13 @@ def test_device_chip_is_passive_and_no_hero_copy_remains(native, pump, monkeypat
     action_pos = window.primary.mapTo(window, QPoint(0, 0))
     assert chip_pos.y() + chip.height() < action_pos.y()
     assert action_pos.y() + window.primary.height() < window.height()
-    assert abs(chip_pos.x() + chip.width() / 2 - window.width() / 2) <= 2
+    row = window.device_row
+    row_pos = row.mapTo(window, QPoint(0, 0))
+    assert abs(row_pos.x() + row.width() / 2 - window.width() / 2) <= 2
+    assert window.wifi_toggle.height() == chip.height()
+    assert window.wifi_toggle.mapTo(window, QPoint(0, 0)).y() == chip_pos.y()
+    assert not window.wifi_toggle.isChecked()
+    assert "Доверять" in window.wifi_toggle.toolTip()
 
     result[0] = phone
     window.poll_timer.start(0)

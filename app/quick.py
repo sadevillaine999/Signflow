@@ -69,6 +69,9 @@ class InstallPlan:
     udid: str
     team: str | None = None
     local_pair: tuple[int, int, int, str] | None = None
+    transport: str | None = None
+    transport_generation: int | None = None
+    mux_device_id: int | None = None
 
     @property
     def needs_password(self):
@@ -86,7 +89,8 @@ class Installer:
         self.folder = folder
         self.auth_file = folder / "session.bin"
         self.catalog: Catalog | None = None
-        self.probe = usb.DeviceProbe()
+        self._device_probe = usb.DeviceProbe()
+        self.probe = self._device_probe
         self.session = None
         self.account = ""
         self.passwords: dict[str, str] = {}
@@ -94,6 +98,13 @@ class Installer:
         self._restoring = False
         self._login_email = ""
         self._previous_team = None
+
+    @property
+    def wifi_enabled(self):
+        return self._device_probe.wifi_enabled
+
+    def set_wifi_enabled(self, enabled):
+        self._device_probe.set_wifi_enabled(enabled)
 
     def open(self):
         self.catalog = Catalog(self.folder)
@@ -226,7 +237,16 @@ class Installer:
 
     def plan(self, source, phone, prior=None):
         if not phone:
-            raise ValueError("Сначала подключите iPhone по USB.")
+            hint = usb.WIFI_HINT if self.wifi_enabled else "Сначала подключите iPhone по USB."
+            raise ValueError(hint)
+        udid = phone["Udid"]
+        route = phone.get("ConnectionType", "USB")
+        if not isinstance(route, str) or route not in usb.ROUTES:
+            raise ValueError("Не удалось подтвердить способ подключения iPhone.")
+        transport, generation = self._device_probe.pin_plan(udid, route)
+        device_id = phone.get("MuxDeviceID")
+        if device_id is not None and not usb.valid_mux_id(device_id):
+            raise ValueError("Подключение iPhone изменилось.")
         expected = None
         if prior is not None:
             reason = self.resign_reason(prior, phone)
@@ -240,26 +260,34 @@ class Installer:
             expected = prior.sha256
         elif source is None:
             raise ValueError("Сначала выберите файл IPA.")
-        udid = phone["Udid"]
         if self.team and (prior is None or prior.team):
             bid, path, meta = history.archive(self.catalog, source, expected)
-            return InstallPlan(bid, meta, path, udid, self.team)
+            return InstallPlan(bid, meta, path, udid, self.team,
+                               transport=transport, transport_generation=generation, mux_device_id=device_id)
         bid, meta, path, pair = prepare(self.catalog, source, udid, expected)
         if prior is not None and not pair:
             raise ValueError("Для переподписи добавьте подходящий сертификат и профиль.")
-        return InstallPlan(bid, meta, path, udid, local_pair=pair)
+        return InstallPlan(bid, meta, path, udid, local_pair=pair,
+                           transport=transport, transport_generation=generation, mux_device_id=device_id)
 
     def cached_password(self, plan):
         return self.passwords.get(plan.local_pair[3]) if plan.local_pair else None
 
     def execute(self, plan: InstallPlan, password=None):
+        if plan.transport is not None:
+            self._device_probe.validate_plan(plan.udid, plan.transport_generation)
+        target = {}
+        if plan.transport is not None:
+            target["transport"] = plan.transport
+        if plan.mux_device_id is not None:
+            target["device_id"] = plan.mux_device_id
         if plan.team:
             if plan.team != self.team:
                 raise ValueError("Сеанс Apple изменился. Войдите снова.")
             try:
                 # Session.install checks the same UDID and verifies bundle ID, version,
                 # and build on the phone after the Rust helper completes.
-                meta, expires = self.session.install(plan.path, plan.udid)
+                meta, expires = self.session.install(plan.path, plan.udid, **target)
             finally:
                 if not self.team:
                     self.logout()
@@ -274,8 +302,8 @@ class Installer:
                 )
                 with ZipFile(output) as ipa:
                     check_usb_entries(ipa)
-                # The USB bridge verifies installed ID, version and build itself.
-                usb.install(plan.udid, output, meta)
+                # Both bridges require the same device, bundle ID, version and build.
+                usb.install(plan.udid, output, meta, **target)
                 expires = history.expiration(output)
             except Exception:
                 if plan.local_pair:

@@ -15,6 +15,7 @@ ICONS = {
     "right": '<path d="m9 5.5 6.5 6.5L9 18.5"/>',
     "close": '<path d="m6 6 12 12M18 6 6 18"/>',
     "settings": '<path d="M4 6h16M4 12h16M4 18h16"/><circle cx="9" cy="6" r="2" fill="CUR"/><circle cx="15" cy="12" r="2" fill="CUR"/><circle cx="10" cy="18" r="2" fill="CUR"/>',
+    "wifi": '<path d="M2.8 8.3a14.6 14.6 0 0 1 18.4 0M6 12a9.5 9.5 0 0 1 12 0m-8.8 3.8a4.5 4.5 0 0 1 5.6 0"/><circle cx="12" cy="19.3" r=".75" fill="CUR" stroke="none"/>',
     "usb": '<path d="M12 21V4m-3 3 3-3 3 3M5 11v3a2 2 0 0 0 2 2h5m0-4h5a2 2 0 0 0 2-2V8"/><circle cx="5" cy="9" r="1.5"/><path d="M17.5 5.5h3v3h-3z"/>',
 }
 PARCEL = """

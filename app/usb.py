@@ -6,10 +6,11 @@ import sys
 from functools import cache
 from hashlib import file_digest
 from pathlib import Path
+from threading import Lock
 
 
 class BridgeUnavailable(ValueError):
-    """Windows cannot reach the local Apple USB service."""
+    """Windows cannot reach the local Apple device service."""
 
 
 def installed(family):
@@ -41,24 +42,214 @@ def launch_apple():
 class DeviceProbe:
     def __init__(self):
         self.message = None
+        self._lock = Lock()
+        self._wifi_enabled = False
+        self._generation = 0
+        self._recent_usb = None
+        self._wifi_pin = None
+
+    @property
+    def wifi_enabled(self):
+        with self._lock:
+            return self._wifi_enabled
+
+    def set_wifi_enabled(self, enabled):
+        if type(enabled) is not bool:
+            raise TypeError("Wi-Fi requires an explicit on/off choice.")
+        with self._lock:
+            if enabled != self._wifi_enabled:
+                self._wifi_enabled = enabled
+                self._generation += 1
+                self._wifi_pin = self._recent_usb if enabled else None
+
+    def pin_plan(self, udid, route):
+        with self._lock:
+            if not self._wifi_enabled:
+                if route == "Network":
+                    raise ValueError("Сначала разрешите подключение по Wi-Fi.")
+                return None, None
+            if self._wifi_pin and self._wifi_pin != udid:
+                raise ValueError("Выбран другой iPhone. Установка не началась.")
+            return route, self._generation
+
+    def validate_plan(self, udid, generation):
+        with self._lock:
+            if not self._wifi_enabled or generation != self._generation or (
+                self._wifi_pin and self._wifi_pin != udid
+            ):
+                raise ValueError("Подключение изменилось. Снова выберите iPhone.")
 
     def __call__(self):
+        with self._lock:
+            enabled, generation, pinned = self._wifi_enabled, self._generation, self._wifi_pin
         try:
-            phone = device()
+            phone = routed_phone(pinned) if enabled else device()
         except BridgeUnavailable as exc:
+            with self._lock:
+                if generation != self._generation:
+                    return None
+            if enabled:
+                raise  # Wi-Fi never starts software, changes services, or pairs a phone.
             if not self.message:
                 try:
                     name = launch_apple()
                     self.message = (
-                        f"Откройте «{name}» и завершите настройку подключения по USB."
+                        f"Откройте «{name}» и проверьте настройки подключения по USB."
                         if name
                         else "Установите «Устройства Apple» из Microsoft Store и откройте приложение."
                     )
                 except OSError:
                     self.message = "Не удалось запустить программу Apple. Откройте «Устройства Apple» или iTunes вручную."
             raise BridgeUnavailable(self.message) from exc
-        self.message = None
-        return phone
+        with self._lock:
+            if generation != self._generation:
+                return None
+            self.message = None
+            if phone:
+                if phone.get("ConnectionType", "USB") == "USB":
+                    self._recent_usb = phone["Udid"]
+                if enabled:
+                    if self._wifi_pin and phone["Udid"] != self._wifi_pin:
+                        return None
+                    self._wifi_pin = phone["Udid"]
+            return phone
+
+
+WIFI_HINT = (
+    "В «Устройствах Apple» включите показ доверенного iPhone по Wi-Fi. "
+    "Компьютер и iPhone должны быть в одной сети."
+)
+ROUTES = {"USB", "Network"}
+TRANSFER_ERRORS = {
+    "bridge": "Нет связи со службой «Устройства Apple». Откройте её вручную и проверьте подключение.",
+    "untrusted": "Не удалось подтвердить доверие к iPhone по Wi-Fi. Подключите его по USB, разблокируйте и проверьте настройки синхронизации.",
+    "usb_untrusted": "Разблокируйте iPhone, подключите его по USB и подтвердите доверие в «Устройствах Apple».",
+    "not_encrypted": "iPhone не предложил защищённую передачу по Wi-Fi. Для установки подключите его по USB.",
+    "unconfirmed": "iPhone не подтвердил версию приложения. Проверьте подключение и приложение на устройстве.",
+    "disconnected": "Выбранный iPhone отключился или способ подключения изменился. Установка не подтверждена.",
+    "multiple": "Доступно несколько устройств. Оставьте выбранный iPhone подключённым.",
+    "device": "Не удалось выполнить операцию с выбранным iPhone. Проверьте подключение и разрешения.",
+}
+
+
+def _valid_udid(value):
+    return isinstance(value, str) and 0 < len(value) <= 64 and value.isascii() and all(
+        c.isalnum() or c == "-" for c in value
+    )
+
+
+def _routed_bridge(request, *, timeout=14):
+    # Lazy import keeps the existing Apple account wrapper independent of USB discovery at import.
+    from .apple import executable
+
+    try:
+        proc = subprocess.run(
+            [str(executable()), "--iphone-bridge"],
+            input=json.dumps(request).encode("utf-8") + b"\n",
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError as exc:
+        raise BridgeUnavailable(TRANSFER_ERRORS["bridge"]) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(TRANSFER_ERRORS["unconfirmed"] if timeout > 14 else WIFI_HINT) from exc
+    try:
+        result = json.loads(proc.stdout)
+    except (ValueError, UnicodeError) as exc:
+        raise ValueError("Служба iPhone вернула неполный ответ.") from exc
+    if not isinstance(result, dict):
+        raise ValueError("Служба iPhone вернула неполный ответ.")
+    if proc.returncode or result.get("event") == "device_error":
+        cause = result.get("reason")
+        reason = cause if isinstance(cause, str) and cause in TRANSFER_ERRORS else "device"
+        kind = BridgeUnavailable if reason == "bridge" else ValueError
+        raise kind(TRANSFER_ERRORS[reason])
+    return result
+
+
+def valid_mux_id(value):
+    return type(value) is int and 0 < value <= 0xFFFFFFFF
+
+
+def routed_phone(udid=None, transport=None, *, allow_network=True, device_id=None):
+    if transport is None:
+        query = {"action": "list"}
+        if not allow_network:
+            query["usb_only"] = True
+        observed = _routed_bridge(query)
+        found = observed.get("devices")
+        if observed.get("event") != "device_list" or not isinstance(found, list):
+            raise ValueError("Не удалось получить список устройств Apple.")
+        by_udid = {}
+        for record in found:
+            if not isinstance(record, dict):
+                continue
+            key, route = record.get("Udid"), record.get("ConnectionType")
+            mux_id = record.get("MuxDeviceID")
+            if not _valid_udid(key) or not isinstance(route, str) or route not in ROUTES:
+                continue
+            if (not allow_network and route != "USB") or (mux_id is not None and not valid_mux_id(mux_id)):
+                continue
+            if key not in by_udid or route == "USB":
+                by_udid[key] = (route, mux_id)
+        if udid is None:
+            if len(by_udid) > 1:
+                raise ValueError(TRANSFER_ERRORS["multiple"])
+            if not by_udid:
+                return None
+            udid = next(iter(by_udid))
+        if udid not in by_udid:
+            return None
+        transport, observed_id = by_udid[udid]
+        if device_id is not None and observed_id != device_id:
+            raise ValueError(TRANSFER_ERRORS["disconnected"])
+        device_id = observed_id
+    if not _valid_udid(udid) or not isinstance(transport, str) or transport not in ROUTES:
+        raise ValueError("Не удалось подтвердить выбранный iPhone.")
+    if not allow_network and transport != "USB":
+        raise ValueError("Сначала разрешите подключение по Wi-Fi.")
+    query = {"action": "describe", "udid": udid, "transport": transport}
+    if device_id is not None:
+        if not valid_mux_id(device_id):
+            raise ValueError(TRANSFER_ERRORS["disconnected"])
+        query["mux_device_id"] = device_id
+    result = _routed_bridge(query)
+    phone = result.get("phone")
+    if result.get("event") != "device":
+        raise ValueError("Не удалось подтвердить выбранный iPhone.")
+    if phone is None:
+        return None
+    if not isinstance(phone, dict) or phone.get("Udid") != udid or phone.get("ConnectionType") != transport or not (
+        isinstance(phone.get("ProductType"), str) and phone["ProductType"].startswith("iPhone")
+        and isinstance(phone.get("ProductVersion"), str) and phone["ProductVersion"]
+    ) or (device_id is not None and phone.get("MuxDeviceID") != device_id):
+        raise ValueError("Ответ не соответствует выбранному iPhone и способу подключения.")
+    if "MuxDeviceID" in phone and not valid_mux_id(phone["MuxDeviceID"]):
+        raise ValueError(TRANSFER_ERRORS["disconnected"])
+    return phone
+
+
+def transport_request(udid, transport, meta, device_id=None):
+    if not _valid_udid(udid) or not isinstance(transport, str) or transport not in ROUTES:
+        raise ValueError("Не удалось подтвердить выбранный iPhone.")
+    result = {"udid": udid, "transport": transport, "bundle_id": meta.bundle_id,
+              "version": meta.version, "build": meta.build}
+    if device_id is not None:
+        if not valid_mux_id(device_id):
+            raise ValueError("Не удалось подтвердить подключение к выбранному iPhone.")
+        result["mux_device_id"] = device_id
+    return result
+
+
+def require_confirmed(result, udid, transport, device_id=None):
+    if not isinstance(result, dict) or result.get("event") != "installed" or result.get("confirmed") is not True or (
+        result.get("Udid") != udid or result.get("ConnectionType") != transport
+        or (device_id is not None and (not valid_mux_id(result.get("MuxDeviceID"))
+                                       or result.get("MuxDeviceID") != device_id))
+    ):
+        raise ValueError(TRANSFER_ERRORS["unconfirmed"])
 
 
 @cache
@@ -74,6 +265,9 @@ def tool():
 
 
 def command(*args, timeout=12):
+    """Read-only legacy utility. It cannot bind an application transfer to a mux route."""
+    if not args or args[0] not in {"list", "version", "--version"}:
+        raise ValueError("Для установки и проверки используйте выбранное подключение Signflow.")
     try:
         proc = subprocess.run(
             [str(tool()), *args],
@@ -101,58 +295,22 @@ def command(*args, timeout=12):
             raise BridgeUnavailable(
                 "Откройте «Устройства Apple» в Windows и подключите iPhone по USB."
             )
-        if args[0] == "install":
-            raise ValueError(
-                "Установка не подтверждена. Проверьте подпись и разрешения на iPhone. "
-                + str(errors[-1].get("err", "") if errors else "")[:220]
-            )
         raise ValueError("Разблокируйте iPhone и подтвердите доверие компьютеру.")
     return records
 
 
 def device():
-    records = command("list", "--details")
-    devices = next(
-        (x["deviceList"] for x in records if isinstance(x, dict) and "deviceList" in x),
-        None,
-    )
-    if not isinstance(devices, list):
-        raise TypeError("Не удалось прочитать список устройств.")
-    phones = {
-        d["Udid"]: d
-        for d in devices
-        if d.get("Udid")
-        and d.get("ConnectionType", "").upper() == "USB"
-        and d.get("ProductType", "").startswith("iPhone")
-    }
-    if len(phones) > 1:
-        raise ValueError("Оставьте подключённым один iPhone.")
-    return next(iter(phones.values()), None)
+    """Ordinary wired discovery: the local mux lists USB only, without contacting any LAN phone."""
+    return routed_phone(allow_network=False)
 
 
-def install(udid, path, meta):
-    current = device()
-    if not current or current["Udid"] != udid:
-        raise ValueError("Устройство отключено или заменено.")
-    target = f"--udid={udid}"
-    events = command("install", target, f"--path={path}", timeout=1800)
-    if not any(
-        isinstance(e, dict) and e.get("msg") == "installation successful"
-        for e in events
-    ):
-        raise ValueError("Нет подтверждения установки от iPhone.")
-    confirm(udid, meta)
+def install(udid, path, meta, *, transport=None, device_id=None):
+    route = "USB" if transport is None else transport
+    request = {"action": "install_ipa", "path": str(path), **transport_request(udid, route, meta, device_id)}
+    require_confirmed(_routed_bridge(request, timeout=1800), udid, route, device_id)
 
 
-def confirm(udid, meta):
-    apps = command("apps", f"--udid={udid}", timeout=60)
-    if not any(
-        a.get("CFBundleIdentifier") == meta.bundle_id
-        and a.get("CFBundleShortVersionString") == meta.version
-        and str(a.get("CFBundleVersion")) == meta.build
-        for group in apps
-        if isinstance(group, list)
-        for a in group
-        if isinstance(a, dict)
-    ):
-        raise ValueError("Не удалось подтвердить версию приложения на iPhone.")
+def confirm(udid, meta, *, transport=None, device_id=None):
+    route = "USB" if transport is None else transport
+    request = {"action": "confirm", **transport_request(udid, route, meta, device_id)}
+    require_confirmed(_routed_bridge(request, timeout=60), udid, route, device_id)

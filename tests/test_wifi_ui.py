@@ -1,0 +1,123 @@
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+
+from app.quick import Installer
+from test_native_workflow import PHONE, ipa
+
+
+NETWORK = {**PHONE, "ConnectionType": "Network"}
+
+
+class SimulatedController:
+    """Only transport is synthetic; the real shell/catalog/IPA inspection still run."""
+    def __init__(self, path):
+        self.local = Installer(path)
+        self.wifi_enabled = False
+        self.set_requests = []
+        self.probe = Mock(return_value=PHONE)
+        self.plan = Mock(return_value=SimpleNamespace(needs_password=False))
+        self.cached_password = Mock(return_value=None)
+        self.execute = Mock(return_value=SimpleNamespace(warning="", meta=SimpleNamespace(
+            name="Сборка QA", version="1.2", build="42",
+        )))
+
+    def set_wifi_enabled(self, value):
+        self.set_requests.append(value)
+        self.wifi_enabled = value
+
+    def __getattr__(self, name):
+        return getattr(self.local, name)
+
+
+def click(widget):
+    QTest.mouseClick(widget, Qt.MouseButton.LeftButton)
+
+
+def test_native_wifi_opt_in_stale_offline_and_verified_install_dispatch(native, pump, tmp_path):
+    controller = SimulatedController(tmp_path / "wifi-profile")
+    window = native(monitor_device=True, installer=controller)
+    pump(lambda: window.phone == PHONE)
+    assert window.device_chip.toolTip() == "По USB · iOS 19.2"
+    assert window.wifi_toggle.text() == "Wi‑Fi: выкл."
+    assert not window.wifi_toggle.isChecked()
+    assert "Применить" in window.wifi_toggle.toolTip()
+    assert "одной сети" in window.wifi_toggle.toolTip()
+
+    source = ipa(tmp_path / "fixture.ipa")
+    assert window.select(source)
+    pump(lambda: not window.busy)
+    assert window.primary.isEnabled()
+
+    controller.probe.return_value = NETWORK
+    window.wifi_toggle.setFocus()
+    QTest.keyClick(window.wifi_toggle, Qt.Key.Key_Space)
+    assert window.phone is None and not window.primary.isEnabled()
+    pump(lambda: window.phone == NETWORK and not window.busy)
+    assert controller.set_requests == [True]
+    assert window.wifi_toggle.hasFocus()
+    assert window.wifi_toggle.isChecked() and window.wifi_toggle.text() == "Wi‑Fi: вкл."
+    assert window.connection.text() == "iPhone подключён по Wi‑Fi"
+    assert window.device_chip.toolTip() == "По Wi‑Fi · iOS 19.2"
+    assert window.device_chip.property("ready") is True
+    assert window.primary.isEnabled()
+
+    # Real click on Install, with explicit fake service: the exact verified object is sent.
+    click(window.primary)
+    assert not window.wifi_toggle.isEnabled()
+    pump(lambda: window.confirmed and not window.busy)
+    controller.plan.assert_called_once_with(source, NETWORK, None)
+    controller.execute.assert_called_once_with(controller.plan.return_value, None)
+
+    assert window.select(source)
+    pump(lambda: not window.busy)
+    controller.probe.side_effect = ValueError("iPhone не подтвердил доверие.")
+    window.poll_timer.start(0)
+    pump(lambda: window.phone is None and "подтвердил" in window.device_chip.toolTip())
+    assert window.device_chip.property("ready") is False
+    assert not window.primary.isEnabled()
+    assert controller.execute.call_count == 1
+
+    # Don't allow a previously trusted wireless response to arm Install once disabled.
+    controller.probe.side_effect = None
+    controller.probe.return_value = NETWORK
+    click(window.wifi_toggle)
+    assert not window.primary.isEnabled()
+    pump(lambda: window.connection.text() == "iPhone не подключён" and not window._probing)
+    assert controller.set_requests == [True, False]
+    assert not window.wifi_toggle.isChecked() and not window.primary.isEnabled()
+    assert controller.execute.call_count == 1
+
+    controller.probe.return_value = PHONE
+    window.poll_timer.start(0)
+    pump(lambda: window.phone == PHONE)
+    assert window.device_chip.toolTip() == "По USB · iOS 19.2"
+    assert window.primary.isEnabled()
+
+
+def test_old_inflight_probe_cannot_restore_ready_during_wifi_change(native, pump, tmp_path):
+    controller = SimulatedController(tmp_path / "wifi-race-profile")
+    started, release = Event(), Event()
+
+    def probe():
+        if not started.is_set():
+            started.set()
+            assert release.wait(5)
+            return PHONE
+        return None
+
+    controller.probe.side_effect = probe
+    window = native(monitor_device=True, installer=controller)
+    pump(started.is_set)
+    try:
+        click(window.wifi_toggle)
+        assert window.busy and window.phone is None and window.device_caption == "Поиск iPhone…"
+    finally:
+        release.set()
+    pump(lambda: controller.probe.call_count >= 2 and window.connection.text() == "iPhone не подключён")
+    assert window.phone is None and window.device_chip.property("ready") is False
+    assert controller.set_requests == [True]
+    controller.execute.assert_not_called()

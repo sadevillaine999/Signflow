@@ -1,10 +1,9 @@
-use idevice::usbmuxd::{UsbmuxdAddr, UsbmuxdConnection};
 use isideload::{
     anisette::remote_v3::RemoteV3AnisetteProvider,
     auth::apple_account::{
         AppToken, AppleAccount, TwoFactorCallbackParams, TwoFactorCallbackResponse,
     },
-    dev::developer_session::DeveloperSession,
+    dev::{developer_session::DeveloperSession, devices::DevicesApi},
     sideload::{SideloaderBuilder, TeamSelection, builder::MaxCertsBehavior},
     util::{
         callbacks::{ExtensionsBehaviorCallbackBox, MaxCertsCallbackBox},
@@ -12,7 +11,9 @@ use isideload::{
     },
 };
 mod certificates;
+mod network_phone;
 use certificates::{certificate_action, signing_lock};
+use network_phone::{Endpoint, Identity, Route};
 use rootcause::option_ext::OptionExt;
 use rootcause::prelude::*;
 use serde_json::{Value, json};
@@ -128,34 +129,33 @@ async fn run() -> Result<(), Report> {
         }
         let udid = req["udid"].as_str().ok_or_report()?;
         let path = req["path"].as_str().ok_or_report()?;
-        let mut mux = UsbmuxdConnection::default()
-            .await
-            .context("USB connection")?;
-        let devices = mux.get_devices().await.context("USB list")?;
-        let dev = devices
-            .iter()
-            .find(|d| d.udid == udid)
-            .ok_or_report()
-            .context("USB disconnected")?;
-        let provider = dev.to_provider(UsbmuxdAddr::from_env_var()?, "Signflow");
-        if let Err(err) = loader
-            .install_app(&provider, path.into(), false, Some(|_: f32| async {}))
-            .await
-            .context("Install request")
-        {
-            let mut event = failure(&err.into());
-            if matches!(
-                event["reason"].as_str(),
-                Some("certificate_limit" | "lookup" | "pending" | "submission")
-            ) {
+        // Use the exact same bound Apple mux endpoint for both wired and Wi-Fi installs.
+        let result = async {
+            let route = Route::parse(req["transport"].as_str())?;
+            let expected = Identity::read(&req)?;
+            let endpoint = Endpoint::open(udid, route, network_phone::requested_id(&req)?).await?;
+            let phone = endpoint.phone().await?;
+            let name = phone["ProductName"].as_str().ok_or_report()?;
+            loader.get_dev_session()
+                .ensure_device_registered(&team, name, udid, None)
+                .await.context("Failed to register device")?;
+            let signed = loader.sign_app(path.into(), Some(team.clone()), false, Some(|_: f32| async {}))
+                .await.context("Failed to sign app")?;
+            endpoint.install(&signed, &expected, true).await?;
+            Ok::<_, Report>(endpoint.confirmed())
+        }.await;
+        match result {
+            Ok(data) => emit(data),
+            Err(err) => {
+                let mut event = failure(&err);
+                let route_failure = network_phone::reason(&err);
+                if route_failure != "device" {
+                    event["reason"] = json!(route_failure);
+                }
                 event["event"] = json!("install_failed");
                 emit(event);
-                continue;
             }
-            emit(event);
-            return Ok(());
         }
-        emit(json!({"event":"installed"}));
     }
     Ok(())
 }
@@ -210,6 +210,23 @@ fn failure(error: &Report) -> Value {
 #[tokio::main]
 async fn main() {
     let _ = rustls::crypto::ring::default_provider().install_default();
+    if let Some(flag) = std::env::args().nth(1) {
+        if flag != "--iphone-bridge" || std::env::args_os().count() != 2 {
+            std::process::exit(2);
+        }
+        let result = async {
+            let req = receive()?;
+            network_phone::bridge(req).await
+        }.await;
+        match result {
+            Ok(data) => emit(data),
+            Err(err) => {
+                emit(json!({"event":"device_error","reason":network_phone::reason(&err)}));
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if let Err(error) = async {
         isideload::init()?;
         run().await

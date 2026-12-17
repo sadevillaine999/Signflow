@@ -31,6 +31,7 @@ def failure_message(event, signed_in):
     message = "Не удалось войти. Проверьте сеть и данные Apple ID."
     if signed_in:
         message = {
+            **usb.TRANSFER_ERRORS,
             "certificate_limit": "Apple сообщила о лимите сертификатов. Откройте «Сертификаты» и проверьте список.",
             "changed": "Список изменился. Откройте «Сертификаты» ещё раз.",
             "revocation": "Отзыв не подтверждён. Проверьте список сертификатов.",
@@ -43,7 +44,6 @@ def failure_message(event, signed_in):
             "profile": "Не удалось получить профиль установки от Apple.",
             "bundle": "Не удалось подготовить содержимое IPA для подписи.",
             "sign": "Ошибка подписи приложения. Передача на iPhone не началась.",
-            "device": "Сбой при передаче или установке на iPhone.",
             "prepare": "Сбой при подготовке устройства или приложения к установке.",
         }.get(
             event.get("reason"),
@@ -125,27 +125,23 @@ class Session:
         if event["event"] != "revoked":
             raise ValueError("Отзыв не подтверждён. Проверьте список сертификатов.")
 
-    def install(self, path, udid):
+    def install(self, path, udid, *, transport=None, device_id=None):
         if not self.team:
             raise ValueError("Сначала войдите в Apple ID.")
-        phone = usb.device()
+        route = "USB" if transport is None else transport
+        phone = usb.routed_phone(udid, route, device_id=device_id)
         if not phone or phone["Udid"] != udid:
             raise ValueError("iPhone отключён или заменён.")
+        connected_id = phone.get("MuxDeviceID", device_id)
         with TemporaryDirectory() as folder:
             meta = read_ipa(path)
             bundle = unpack(path, Path(folder), allow_nested=True)
-            reply = self.exchange(
-                {"action": "install", "path": str(bundle), "udid": udid}, 1800
-            )
-            if reply["event"] != "installed":
-                raise ValueError("Установка не подтверждена.")
+            signed = Metadata(meta.name, f"{meta.bundle_id}.{self.team}", meta.version, meta.build)
+            req = {"action": "install", "path": str(bundle),
+                   **usb.transport_request(udid, route, signed, connected_id)}
+            reply = self.exchange(req, 1800)
+            usb.require_confirmed(reply, udid, route, connected_id)
             expires = expiration(bundle)
-        usb.confirm(
-            udid,
-            Metadata(
-                meta.name, f"{meta.bundle_id}.{self.team}", meta.version, meta.build
-            ),
-        )
         return meta, expires
 
     def close(self):

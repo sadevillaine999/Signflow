@@ -158,7 +158,7 @@ def test_settings_preserves_selected_build_assets_and_sign_dispatch(native, pump
 
 @pytest.mark.parametrize("route", ["picker", "drop"])
 def test_explicit_bad_ipa_replacement_disarms_old_install_but_picker_cancel_keeps_it(native, pump, tmp_path, monkeypatch, route):
-    phone = {"Udid": "only-a-test-device", "ProductVersion": "19.2"}
+    phone = {"Udid": "only-a-test-device", "ProductVersion": "19.2", "ProductType": "iPhone15,2", "ConnectionType": "USB"}
     monkeypatch.setattr(usb, "device", lambda: phone)
     first = fixture_ipa(tmp_path / "a.ipa")
     invalid = tmp_path / "сломанный.ipa"

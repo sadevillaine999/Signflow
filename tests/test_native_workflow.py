@@ -1,5 +1,8 @@
+import json
 import plistlib
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 from zipfile import ZipFile
 
@@ -37,26 +40,51 @@ def mouse(button):
     QTest.mouseClick(button, Qt.MouseButton.LeftButton)
 
 
-@pytest.mark.parametrize("confirm_version", ["42", "41"])
-def test_real_window_ipa_drop_usb_verify_and_history(native, pump, tmp_path, monkeypatch, confirm_version):
+@pytest.mark.parametrize("result", ["verified", "wrong-build", "late-network", "wrong-mux-id"])
+def test_real_window_ipa_drop_usb_verify_and_history(native, pump, tmp_path, monkeypatch, result):
     test_file = ipa(tmp_path / "Проект с длинным именем.ipa")
-    calls = []
+    usb_id, network_id = 61, 93
+    selected_phone = {**PHONE, "MuxDeviceID": usb_id}
+    requests = []
 
-    def bridge(*args, **kwargs):
-        calls.append(args)
-        match args[0]:
-            case "list":
-                return [{"deviceList": [PHONE]}]
-            case "install":
-                return [{"msg": "installation successful"}]
-            case "apps":
-                return [[{**APP, "CFBundleVersion": confirm_version}]]
-        raise AssertionError(args)
+    def routed(argv, *, input, **kwargs):
+        assert len(argv) == 2 and argv[1] == "--iphone-bridge"
+        request = json.loads(input)
+        requests.append(request)
+        action = request["action"]
+        if action == "list":
+            assert request == {"action": "list", "usb_only": True}
+            device_table = [
+                {"Udid": PHONE["Udid"], "ConnectionType": "Network", "MuxDeviceID": network_id},
+                {"Udid": PHONE["Udid"], "ConnectionType": "USB", "MuxDeviceID": usb_id},
+            ]
+            event = {"event": "device_list", "devices": [row for row in device_table if row["ConnectionType"] == "USB"]}
+            code = 0
+        else:
+            assert request["transport"] == "USB" and request["udid"] == PHONE["Udid"]
+            assert request["mux_device_id"] == usb_id
+            if action == "describe":
+                event = {"event": "device", "phone": selected_phone}
+                code = 0
+            else:
+                assert action == "install_ipa"
+                if result in ("verified", "wrong-mux-id"):
+                    event = {"event": "installed", "Udid": request["udid"], "ConnectionType": "USB",
+                             "MuxDeviceID": usb_id if result == "verified" else network_id, "confirmed": True}
+                    code = 0
+                else:
+                    # In the late case only a Network advertisement survives
+                    # the handoff; don't allow unscoped tools or fallback.
+                    event = {"event": "device_error", "reason": "unconfirmed" if result == "wrong-build" else "disconnected"}
+                    code = 1
+        return subprocess.CompletedProcess(argv, code, json.dumps(event).encode(), b"")
 
-    monkeypatch.setattr(usb, "command", bridge)
+    old_tool = Mock(side_effect=AssertionError("go-ios must not reselect the phone by UDID"))
+    monkeypatch.setattr(usb, "command", old_tool)
+    monkeypatch.setattr(usb, "subprocess", SimpleNamespace(run=routed, TimeoutExpired=subprocess.TimeoutExpired))
     window = native(monitor_device=True)
     pump(lambda: bool(window.phone))
-    assert not window.confirmed and window.phone == PHONE
+    assert not window.confirmed and window.phone == selected_phone and not window.wifi_toggle.isChecked()
 
     def mime_for(paths):
         mime = QMimeData()
@@ -80,25 +108,30 @@ def test_real_window_ipa_drop_usb_verify_and_history(native, pump, tmp_path, mon
     assert window.primary.isEnabled()
     mouse(window.primary)
     pump(lambda: not window.busy)
-    install = next(args for args in calls if args[0] == "install")
-    assert install[1] == "--udid=" + PHONE["Udid"]
-    assert install[2].startswith("--path=" + str(window.service.folder))
-    assert ("apps", "--udid=" + PHONE["Udid"]) in calls
-    assert window.confirmed is (confirm_version == "42")
+    request, = (request for request in requests if request["action"] == "install_ipa")
+    assert any(request["action"] == "describe" for request in requests)
+    assert all(request["transport"] == "USB" for request in requests if request["action"] != "list")
+    assert request["udid"] == PHONE["Udid"] and request["mux_device_id"] == usb_id
+    old_tool.assert_not_called()
+    assert Path(request["path"]).parent == window.service.folder
+    assert (request["bundle_id"], request["version"], request["build"]) == (
+        APP["CFBundleIdentifier"], APP["CFBundleShortVersionString"], APP["CFBundleVersion"],
+    )
+    assert window.confirmed is (result == "verified")
     rows = history.entries(window.service.catalog)
-    if confirm_version == "42":
+    if result == "verified":
         assert len(rows) == 1
         assert rows[0].source_name == test_file.name
         assert rows[0].device == history.fingerprint(PHONE["Udid"])
         assert "подтверждена" in window.status.text()
     else:
-        assert not rows
-        assert "версию" in window.status.text() and window.message_kind == "error"
+        assert not rows and window.message_kind == "error"
+        assert ("отключился" if result == "late-network" else "версию") in window.status.text()
 
 
 def test_device_absence_and_bad_ipa_do_not_start_install(native, pump, tmp_path, monkeypatch):
-    bridge = Mock(return_value=[{"deviceList": []}])
-    monkeypatch.setattr(usb, "command", bridge)
+    bridge = Mock(return_value={"event": "device_list", "devices": []})
+    monkeypatch.setattr(usb, "_routed_bridge", bridge)
     window = native(monitor_device=True)
     pump(lambda: window.connection.text() == "iPhone не подключён")
     corrupt = tmp_path / "broken.ipa"
@@ -109,7 +142,7 @@ def test_device_absence_and_bad_ipa_do_not_start_install(native, pump, tmp_path,
     assert window.select(ipa(tmp_path / "valid.ipa"))
     pump(lambda: not window.busy)
     assert window.path and not window.primary.isEnabled()
-    assert all(call.args[0] == "list" for call in bridge.call_args_list)
+    assert all(call.args == ({"action": "list", "usb_only": True},) for call in bridge.call_args_list)
     assert not history.entries(window.service.catalog)
 
 
@@ -278,8 +311,6 @@ def test_native_advanced_catalog_and_embedded_certificate_request(native, qapp, 
     assert window.pages.currentWidget() is window.home_page
 
 def test_inline_confirm_revoke_then_refresh_failure_and_failed_logout(native, qapp, pump, monkeypatch):
-    from app import certificates
-
     window = native()
     serial = "SYNTHETIC-DEVELOPMENT-CERT-92E5A042"
     session = Mock(team="test-team")
@@ -307,8 +338,11 @@ def test_inline_confirm_revoke_then_refresh_failure_and_failed_logout(native, qa
 
     # A directory simulates an unlink failure without touching any real token.
     window.service.auth_file.mkdir()
-    monkeypatch.setattr(certificates, "confirm", lambda *args: True)
     mouse(window.account)
+    assert window.pages.currentWidget() is window.logout_page
+    assert window.service.auth_file.is_dir()
+    session.close.assert_not_called()
+    mouse(window.logout_page.confirm)
     pump(lambda: not window.busy and window.certificate_page is None)
     assert window.pages.currentWidget() is window.home_page
     assert not window.service.team and window.message_kind == "error"

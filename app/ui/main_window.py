@@ -15,6 +15,7 @@ from ..quick import Installer
 from .dialogs import Code, Login, Team
 from .jobs import Jobs, error_message
 from .library import Library
+from .logout import LogoutPage
 from .phone import Horizon, PhoneView
 from .widgets import FlowButton, image, label
 
@@ -29,6 +30,11 @@ QLabel#fileSelection { color: #e8f0f8; font-size: 14px; }
 QLabel#feedback { color: #d5e6f4; font-size: 13px; }
 """
 CONNECT_HINT = "Подключите iPhone по USB, разблокируйте и нажмите «Доверять»."
+WIFI_HINT = (
+    "Для первого подключения используйте USB и подтвердите «Доверять» на iPhone. "
+    "В «Устройства Apple» выберите iPhone → «Основные», включите показ по Wi‑Fi и нажмите «Применить». "
+    "Подключите iPhone и компьютер к одной сети."
+)
 
 
 
@@ -44,6 +50,9 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         self.monitor_device, self.restore_saved = monitor_device, restore_saved
         self.service = installer or Installer(folder)
+        self._wifi_enabled = getattr(self.service, "wifi_enabled", False) is True
+        self._wifi_requested = None
+        self._device_art = None
         self.jobs = Jobs(self)
         self.poll_timer = QTimer(self)
         self.poll_timer.setSingleShot(True)
@@ -54,7 +63,8 @@ class MainWindow(QMainWindow):
         self.path = self.metadata = self.phone = None
         self.rows = ()
         self.settings = None
-        self.library = self.certificate_page = None
+        self.library = self.certificate_page = self.logout_page = None
+        self._logout_origin = None
         self.confirmed = self.receiving = False
         self.device_caption = "Поиск iPhone…" if monitor_device else "USB не проверяется"
         self.device_details = CONNECT_HINT
@@ -117,7 +127,11 @@ class MainWindow(QMainWindow):
         copy_layout = QVBoxLayout(self.controls)
         copy_layout.setContentsMargins(0, 0, 0, 0)
         copy_layout.setSpacing(10)
-        self.device_chip = QFrame(self.controls)
+        self.device_row = QWidget(self.controls)
+        device_layout = QHBoxLayout(self.device_row)
+        device_layout.setContentsMargins(0, 0, 0, 0)
+        device_layout.setSpacing(8)
+        self.device_chip = QFrame(self.device_row)
         self.device_chip.setObjectName("deviceChip")
         self.device_chip.setFixedHeight(32)
         self.device_chip.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -129,7 +143,16 @@ class MainWindow(QMainWindow):
         self.connection = label("", "deviceCaption", self.device_chip)
         chip_layout.addWidget(self.device_icon)
         chip_layout.addWidget(self.connection)
-        copy_layout.addWidget(self.device_chip, alignment=Qt.AlignmentFlag.AlignHCenter)
+        device_layout.addWidget(self.device_chip)
+        self.wifi_toggle = FlowButton(parent=self.device_row, style="quiet")
+        self.wifi_toggle.setObjectName("wifiTransport")
+        self.wifi_toggle.setFixedSize(102, self.device_chip.height())
+        self.wifi_toggle.setCheckable(True)
+        self.wifi_toggle.setToolTip(WIFI_HINT)
+        self.wifi_toggle.setAccessibleDescription(WIFI_HINT)
+        self.wifi_toggle.clicked.connect(self._set_wifi_enabled)
+        device_layout.addWidget(self.wifi_toggle)
+        copy_layout.addWidget(self.device_row, alignment=Qt.AlignmentFlag.AlignHCenter)
 
         self.selection = label("", "fileSelection", self.controls)
         self.selection.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -163,7 +186,8 @@ class MainWindow(QMainWindow):
 
     @property
     def busy(self):
-        return bool(self.operation or self.settings is not None and self.settings.busy)
+        return bool(self.operation or self._wifi_requested is not None
+                    or self.settings is not None and self.settings.busy)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -200,7 +224,16 @@ class MainWindow(QMainWindow):
             for widget in (self.device_chip, self.connection):
                 widget.style().unpolish(widget)
                 widget.style().polish(widget)
-            self.device_icon.setPixmap(image("usb", 16, "#c8eddf" if connected else "#c1d6e8"))
+        icon = "wifi" if connected and self.phone.get("ConnectionType") == "Network" else "usb"
+        if self._device_art != (icon, connected):
+            self._device_art = (icon, connected)
+            self.device_icon.setPixmap(image(icon, 16, "#c8eddf" if connected else "#c1d6e8"))
+        self.wifi_toggle.setEnabled(enabled and self.monitor_device)
+        self.wifi_toggle.setChecked(self._wifi_enabled if self._wifi_requested is None else self._wifi_requested)
+        self.wifi_toggle.setText("Wi‑Fi: " + ("…" if self._wifi_requested is not None
+                                           else "вкл." if self._wifi_enabled else "выкл."))
+        self.wifi_toggle.setAccessibleName("Разрешить подключение по Wi‑Fi")
+        self.wifi_toggle.set_tone("nav" if self._wifi_enabled else "quiet")
         self.device_chip.setToolTip(self.device_details)
         self.connection.setText(self.device_caption)
         # Refit immediately on device-state changes, including before the next layout pass.
@@ -281,23 +314,63 @@ class MainWindow(QMainWindow):
 
     def _probed(self, future):
         self._probing = False
-        if self._closing:
+        if self._closing or self._wifi_requested is not None:
             return
         try:
-            self.phone = future.result()
+            phone = future.result()
+            transport = phone.get("ConnectionType") if isinstance(phone, dict) else None
+            self.phone = phone if transport and phone.get("Udid") and (
+                transport == "USB" or transport == "Network" and self._wifi_enabled
+            ) else None
             if self.phone:
                 version = self.phone.get("ProductVersion")
-                self.device_caption = "iPhone подключён"
-                self.device_details = f"По USB · iOS {version}" if version else "iPhone подключён по USB."
+                if transport == "Network":
+                    self.device_caption = "iPhone подключён по Wi‑Fi"
+                    self.device_details = f"По Wi‑Fi · iOS {version}" if version else "iPhone подключён по Wi‑Fi."
+                else:
+                    self.device_caption = "iPhone подключён"
+                    self.device_details = f"По USB · iOS {version}" if version else "iPhone подключён по USB."
             else:
                 self.device_caption = "iPhone не подключён"
-                self.device_details = CONNECT_HINT
+                self.device_details = WIFI_HINT if self._wifi_enabled else CONNECT_HINT
         except Exception as exc:
             self.phone = None
             self.device_caption = "Нет связи с iPhone"
-            self.device_details = error_message(exc, "Не удалось проверить USB. Проверьте «Устройства Apple» и кабель.")
+            self.device_details = error_message(
+                exc, WIFI_HINT if self._wifi_enabled else "Не удалось проверить USB. Проверьте «Устройства Apple» и кабель."
+            )
         self._render()
         self.poll_timer.start(3000)
+
+    def _set_wifi_enabled(self, enabled):
+        if self.busy or self._closing or not self.monitor_device or not self.catalog_loaded:
+            self._render()
+            return
+        restore_focus = self.wifi_toggle.hasFocus()
+        self.poll_timer.stop()
+        self._wifi_requested = enabled
+        # A previous detection isn't evidence of a current connection after a mode change.
+        self.phone = None
+        self.device_caption = "Поиск iPhone…"
+        self.device_details = WIFI_HINT if enabled else CONNECT_HINT
+        self._render()
+        shifted_focus = self.focusWidget()
+
+        def received(future):
+            self._wifi_requested = None
+            self._wifi_enabled = self.service.wifi_enabled
+            try:
+                future.result()
+            except Exception:
+                self._status("Не удалось изменить режим Wi‑Fi.", "error")
+            else:
+                self._render()
+            if (restore_focus and self.focusWidget() is shifted_focus
+                    and self.pages.currentWidget() is self.home_page):
+                self.wifi_toggle.setFocus(Qt.FocusReason.OtherFocusReason)
+            self.poll_timer.start(0)
+
+        self.jobs.run(lambda: self.service.set_wifi_enabled(enabled), received)
 
     def _primary(self):
         if self.path is not None and not self.confirmed:
@@ -377,25 +450,7 @@ class MainWindow(QMainWindow):
         if self.busy or not self.catalog_loaded:
             return
         if self.service.team:
-            if not certificates.confirm(self, "Signflow · Выйти из Apple ID?", "Сохранённый вход на этом компьютере будет удалён."):
-                return
-            if self.certificate_page is not None:
-                if self.pages.currentWidget() is self.certificate_page:
-                    self.navigate_home()
-                page, self.certificate_page = self.certificate_page, None
-                self.pages.removeWidget(page)
-                page.deleteLater()
-            self._begin("login", "Завершаем сеанс…")
-
-            def done(future):
-                try:
-                    future.result()
-                except Exception:
-                    self._finish("Не удалось удалить сохранённый сеанс Windows.", "error")
-                else:
-                    self._finish("Сеанс завершён.")
-
-            self.jobs.run(lambda: self.service.logout(forget=True), done)
+            self._open_logout()
             return
         dialog = Login(self)
         accepted = dialog.exec() == QDialog.DialogCode.Accepted
@@ -405,6 +460,50 @@ class MainWindow(QMainWindow):
         if accepted and request:
             self._begin("login", "Подключаемся к Apple…")
             self.jobs.run(lambda: self.service.start_login(request, remember=remember), self._login_received)
+
+    def _open_logout(self):
+        if self.logout_page is None:
+            self.logout_page = LogoutPage(self.pages)
+            self.logout_page.cancel_requested.connect(self._cancel_logout)
+            self.logout_page.confirm_requested.connect(self._confirm_logout)
+            self.pages.addWidget(self.logout_page)
+        current = self.pages.currentWidget()
+        if current is not self.logout_page:
+            self._logout_origin = current
+            self._switch_page(self.logout_page)
+        self.logout_page.present()
+
+    def _cancel_logout(self):
+        if self.pages.currentWidget() is not self.logout_page:
+            return
+        origin = self._logout_origin
+        self._switch_page(origin if origin is not None and self.pages.indexOf(origin) >= 0 else self.home_page)
+        self.account.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _confirm_logout(self):
+        if self.pages.currentWidget() is not self.logout_page or self.busy or self._closing:
+            return
+        if not self.service.team:
+            self.navigate_home()
+            return
+        if self.certificate_page is not None:
+            page, self.certificate_page = self.certificate_page, None
+            self.pages.removeWidget(page)
+            page.deleteLater()
+        self._switch_page(self.home_page)
+        self._begin("login", "Завершаем сеанс…")
+
+        def done(future):
+            try:
+                future.result()
+            except Exception:
+                self._finish("Не удалось удалить сохранённый сеанс Windows.", "error")
+            else:
+                self._finish("Сеанс завершён.")
+            if self.pages.currentWidget() is self.home_page:
+                self.account.setFocus(Qt.FocusReason.OtherFocusReason)
+
+        self.jobs.run(lambda: self.service.logout(forget=True), done)
 
     def _login_received(self, future):
         try:
@@ -431,6 +530,8 @@ class MainWindow(QMainWindow):
             self._finish(step.message, "error" if step.kind == "failed" and step.message != "Вход отменён." else "neutral")
 
     def _switch_page(self, page):
+        if page is not self.logout_page:
+            self._logout_origin = None
         self.pages.setCurrentWidget(page)
         self.page_escape.setEnabled(page is not self.home_page)
         self.history_button.set_tone("ink" if page is self.library else "nav")
@@ -455,6 +556,8 @@ class MainWindow(QMainWindow):
             self.navigate_home()
         elif current is self.settings and not self.settings.escape():
             self.navigate_home()
+        elif current is self.logout_page:
+            self._cancel_logout()
 
     def _open_certificates(self):
         if self.busy or not self.service.team or self._closing:
@@ -588,7 +691,7 @@ class MainWindow(QMainWindow):
         try:
             result, rows = future.result()
         except Exception as exc:
-            self._finish(error_message(exc, "Установка не подтверждена. Проверьте кабель, разрешения на iPhone и подпись."), "error")
+            self._finish(error_message(exc, "Установка не подтверждена. Проверьте подключение, разрешения на iPhone и подпись."), "error")
             return
         self.confirmed = True
         if rows is not None:
