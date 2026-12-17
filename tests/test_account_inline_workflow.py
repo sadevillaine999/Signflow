@@ -4,6 +4,7 @@ from unittest.mock import Mock
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QLabel
 
 from app import quick, vault
 
@@ -50,8 +51,17 @@ def test_inline_apple_credentials_code_and_team_keep_real_installer_contract(nat
     click(window.account)
     page = window.login_page
     one_window(window, page, qapp)
-    assert "Anisette (ani.iloader.app)" in page.lead.text()
+    assert not page.lead.isVisible() and not page.help_panel.isVisible()
     assert page.stage == "credentials" and page.remember.isChecked()
+    page.remember.setFocus()
+    QTest.keyClick(page.remember, Qt.Key.Key_Tab)
+    assert page.help_toggle.hasFocus()
+    QTest.keyClick(page.help_toggle, Qt.Key.Key_Space)
+    assert page.help_panel.isVisible()
+    disclosure = " ".join(field.text() for field in page.help_panel.findChildren(QLabel) if field.isVisible())
+    assert "Anisette (ani.iloader.app)" in disclosure and "Windows защищает токен" in disclosure
+    QTest.keyClick(page.help_toggle, Qt.Key.Key_Space)
+    assert not page.help_panel.isVisible()
     page.remember.setChecked(remember)
     page.email.setText("test@example.invalid")
     page.secret.setText("synthetic-secret")
@@ -74,7 +84,8 @@ def test_inline_apple_credentials_code_and_team_keep_real_installer_contract(nat
     click(page.submit)
     pump(lambda: not window.busy and window.service.team == "test-team-b")
     assert window.pages.currentWidget() is history and history.search.text() == "Сохранённый запрос"
-    assert not window.status.text() and window.account_badge.text() == "Apple ID подключён"
+    assert not window.status.text() and window.account.text() == "Выйти"
+    assert window.home_page.findChild(QLabel, "accountBadge") is None
     assert not page.secret.text() and not page.code.text() and not page.email.text()
     assert page.teams.count() == 0
     assert requests == [
@@ -112,7 +123,9 @@ def test_inline_failure_preserves_disclosure_and_does_not_save_or_reveal_secret(
     assert not page.email.text() and not page.secret.text()
 
 
-def test_busy_sign_in_cannot_submit_twice_close_or_escape_then_code_can_cancel(native, qapp, pump, monkeypatch):
+@pytest.mark.parametrize("motion", [True, False])
+def test_busy_sign_in_cannot_submit_twice_close_or_escape_then_code_can_cancel(native, qapp, pump, monkeypatch, motion):
+    monkeypatch.setattr("app.ui.login_page.animated", lambda: motion)
     started, release = Event(), Event()
     session = Mock(team=None)
 
@@ -132,6 +145,12 @@ def test_busy_sign_in_cannot_submit_twice_close_or_escape_then_code_can_cancel(n
     try:
         pump(started.is_set)
         assert page.working and not page.submit.isEnabled() and not page.cancel.isEnabled()
+        assert page.submit.text() == "Подождите" and page.status.text() == "Входим в Apple ID…"
+        assert page.status.isVisible() and page.progress.isVisible() is motion
+        assert page.static_progress.isVisible() is not motion
+        assert (page.progress.minimum(), page.progress.maximum()) == (0, 0)
+        assert page.secret.placeholderText() == "Пароль введён"
+        assert not page.secret.text() and not page.secret.isUndoAvailable()
         click(page.submit)
         QTest.keyClick(page, Qt.Key.Key_Escape)
         window.close()
@@ -141,6 +160,8 @@ def test_busy_sign_in_cannot_submit_twice_close_or_escape_then_code_can_cancel(n
     finally:
         release.set()
     pump(lambda: page.stage == "code" and not window.busy)
+    assert not page.progress.isVisible() and not page.static_progress.isVisible()
+    assert not page.status.isVisible() and not page.secret.placeholderText()
     page.code.setText("123")
     click(page.close_btn)
     pump(lambda: window.pages.currentWidget() is window.home_page and not window.busy)

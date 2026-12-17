@@ -4,8 +4,8 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from unicodedata import normalize
 
-from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QPainter, QPen
 from PySide6.QtWidgets import (
     QAbstractButton, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
     QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
@@ -62,10 +62,31 @@ def card_box():
     return f
 
 
+class GridCard(QFrame):
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("paper")
+        self.keyboard_focus = False
+
+    def show_keyboard_focus(self, visible):
+        if self.keyboard_focus != visible:
+            self.keyboard_focus = visible
+            self.update()
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.keyboard_focus:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(QPen(QColor("#2b6095"), 2))
+            painter.drawRoundedRect(QRectF(self.rect()).adjusted(1.3, 1.3, -1.3, -1.3), 16, 16)
+
+
 class FileLink(QAbstractButton):
     def __init__(self, row, parent):
         super().__init__(parent)
         self.row = row
+        self._keyboard_focus = False
         title = display_name(row)
         self.setText(title)
         self.setAccessibleName("Открыть " + title)
@@ -78,12 +99,42 @@ class FileLink(QAbstractButton):
     def sizeHint(self):
         return QSize(201, 111)
 
+    def _outline(self, visible):
+        card = self.parentWidget()
+        if isinstance(card, GridCard):
+            card.show_keyboard_focus(visible)
+
+    def focusInEvent(self, event):
+        reason = event.reason()
+        if reason != Qt.FocusReason.ActiveWindowFocusReason:
+            self._keyboard_focus = reason in (
+                Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason, Qt.FocusReason.ShortcutFocusReason,
+            )
+        super().focusInEvent(event)
+        self._outline(self._keyboard_focus)
+
+    def focusOutEvent(self, event):
+        if event.reason() != Qt.FocusReason.ActiveWindowFocusReason:
+            self._keyboard_focus = False
+        super().focusOutEvent(event)
+        self._outline(False)
+
+    def mousePressEvent(self, event):
+        self._keyboard_focus = False
+        self._outline(False)
+        super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if not event.isAutoRepeat():
+                self.click()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if self.hasFocus():
-            p.setPen(QColor("#5b96cb"))
-            p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 9, 9)
         p.drawPixmap(4, 6 if self.underMouse() else 9, image("ipa", 51))
         font = QFont(self.font())
         font.setPixelSize(16)
@@ -210,7 +261,7 @@ class Library(QWidget):
 
     def escape(self):
         if self.key is not None:
-            self.back_to_grid()
+            self.back_to_grid(keyboard=True)
         else:
             self.back_requested.emit()
 
@@ -251,7 +302,7 @@ class Library(QWidget):
         self.cards = []
         self._displayed_columns = 0
         for key, rows in self.files.items():
-            f = card_box()
+            f = GridCard()
             body = QVBoxLayout(f)
             body.setContentsMargins(13, 11, 13, 12)
             body.setSpacing(6)
@@ -322,12 +373,14 @@ class Library(QWidget):
     def _restore_grid_scroll(self):
         self.grid_scroll.verticalScrollBar().setValue(self._grid_y)
 
-    def back_to_grid(self):
+    def back_to_grid(self, *, keyboard=False):
         selected, self.key = self.key, None
         self.stack.setCurrentWidget(self.grid_scroll if self.files else self.empty)
         if selected in self.files:
             i = list(self.files).index(selected)
-            self.cards[i][1].setFocus(Qt.FocusReason.OtherFocusReason)
+            self.cards[i][1].setFocus(
+                Qt.FocusReason.TabFocusReason if keyboard else Qt.FocusReason.OtherFocusReason
+            )
         QTimer.singleShot(0, self._restore_grid_scroll)
 
     def _render_detail(self):

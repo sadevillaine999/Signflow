@@ -2,6 +2,7 @@ from unittest.mock import Mock
 
 import pytest
 from PySide6.QtCore import QPoint
+from PySide6.QtWidgets import QLabel
 
 from test_native_workflow import PHONE, ipa
 from test_wifi_ui import NETWORK, SimulatedController, click
@@ -19,15 +20,15 @@ def test_selected_ipa_summary_account_and_exact_transport_colors(native, pump, t
     path = ipa(tmp_path / long_name)
     assert window.select(path)
     pump(lambda: window.path == path and not window.busy and window.primary.isVisible())
-    assert window.selection_card.isVisible() and window.account_badge.isVisible()
-    assert window.account_badge.text() == "Apple ID подключён"
+    assert window.selection_card.isVisible() and window.account.text() == "Выйти"
+    assert window.home_page.findChild(QLabel, "accountBadge") is None
+    assert window.device_row.layout().count() == 2
     assert window.selection.toolTip() == long_name and window.selection.accessibleName() == long_name
     assert window.selection.text() != long_name and "…" in window.selection.text()
     assert "Синтетическая сборка" in window.selection_details.text()
     assert "1.2 (42)" in window.selection_details.text()
     assert not window.status.isVisible()
     assert window.primary.height() == window.replace.height() == 44
-    assert window.account_badge.height() <= window.device_chip.height()
 
     def sample():
         return window.device_chip.grab().toImage().pixelColor(8, 16).name()

@@ -43,11 +43,27 @@ class Catalog:
                     size=dest.stat().st_size,
                 )
             with self.engine.begin() as conn:
-                return conn.scalar(
+                build_id = conn.scalar(
                     text("""INSERT INTO ipa_files(name,bundle_id,version,build,file_name,source_name,size,sha256)
-                VALUES (:name,:bundle_id,:version,:build,:file_name,:source_name,:size,:sha256) RETURNING id"""),
+                VALUES (:name,:bundle_id,:version,:build,:file_name,:source_name,:size,:sha256)
+                ON CONFLICT(sha256) DO NOTHING RETURNING id"""),
                     fields,
                 )
+                if build_id is None:
+                    canonical = conn.execute(
+                        text("SELECT id,file_name FROM ipa_files WHERE sha256=:sha256"),
+                        {"sha256": fields["sha256"]},
+                    ).one()
+            if build_id is not None:
+                return build_id
+            path = self.folder / canonical.file_name
+            if path.resolve().parent != self.folder.resolve():
+                raise ValueError("Недопустимый путь к сохранённой сборке.")
+            with path.open("rb") as stream:
+                if file_digest(stream, "sha256").hexdigest() != fields["sha256"]:
+                    raise ValueError("Сохранённая сборка изменилась.")
+            dest.unlink()
+            return canonical.id
         except Exception:
             dest.unlink(missing_ok=True)
             raise

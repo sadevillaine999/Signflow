@@ -9,7 +9,15 @@ from pathlib import Path
 from threading import Lock
 
 
-class BridgeUnavailable(ValueError):
+class DeviceProbeError(ValueError):
+    """Sanitized failure with a reason safe to expose in the desktop UI."""
+
+    def __init__(self, reason, message):
+        super().__init__(message)
+        self.reason = reason
+
+
+class BridgeUnavailable(DeviceProbeError):
     """Windows cannot reach the local Apple device service."""
 
 
@@ -41,7 +49,6 @@ def launch_apple():
 
 class DeviceProbe:
     def __init__(self):
-        self.message = None
         self._lock = Lock()
         self._wifi_enabled = False
         self._generation = 0
@@ -84,27 +91,14 @@ class DeviceProbe:
             enabled, generation, pinned = self._wifi_enabled, self._generation, self._wifi_pin
         try:
             phone = routed_phone(pinned) if enabled else device()
-        except BridgeUnavailable as exc:
+        except ValueError:
             with self._lock:
                 if generation != self._generation:
                     return None
-            if enabled:
-                raise  # Wi-Fi never starts software, changes services, or pairs a phone.
-            if not self.message:
-                try:
-                    name = launch_apple()
-                    self.message = (
-                        f"Откройте «{name}» и проверьте настройки подключения по USB."
-                        if name
-                        else "Установите «Устройства Apple» из Microsoft Store и откройте приложение."
-                    )
-                except OSError:
-                    self.message = "Не удалось запустить программу Apple. Откройте «Устройства Apple» или iTunes вручную."
-            raise BridgeUnavailable(self.message) from exc
+            raise
         with self._lock:
             if generation != self._generation:
                 return None
-            self.message = None
             if phone:
                 if phone.get("ConnectionType", "USB") == "USB":
                     self._recent_usb = phone["Udid"]
@@ -121,7 +115,9 @@ WIFI_HINT = (
 )
 ROUTES = {"USB", "Network"}
 TRANSFER_ERRORS = {
-    "bridge": "Нет связи со службой «Устройства Apple». Откройте её вручную и проверьте подключение.",
+    "bridge": "Служба подключения Apple не отвечает. Откройте «Устройства Apple» и проверьте, виден ли там iPhone.",
+    "helper": "Не удалось запустить компонент Signflow для подключения к iPhone. Проверьте файлы Signflow.",
+    "probe_timeout": "Проверка подключения iPhone не завершилась вовремя. Проверьте, виден ли iPhone в «Устройствах Apple».",
     "untrusted": "Не удалось подтвердить доверие к iPhone по Wi-Fi. Подключите его по USB, разблокируйте и проверьте настройки синхронизации.",
     "usb_untrusted": "Разблокируйте iPhone, подключите его по USB и подтвердите доверие в «Устройствах Apple».",
     "not_encrypted": "iPhone не предложил защищённую передачу по Wi-Fi. Для установки подключите его по USB.",
@@ -152,9 +148,10 @@ def _routed_bridge(request, *, timeout=14):
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except OSError as exc:
-        raise BridgeUnavailable(TRANSFER_ERRORS["bridge"]) from exc
+        raise DeviceProbeError("helper", TRANSFER_ERRORS["helper"]) from exc
     except subprocess.TimeoutExpired as exc:
-        raise ValueError(TRANSFER_ERRORS["unconfirmed"] if timeout > 14 else WIFI_HINT) from exc
+        reason = "probe_timeout" if request.get("action") in ("list", "describe") else "unconfirmed"
+        raise DeviceProbeError(reason, TRANSFER_ERRORS[reason]) from exc
     try:
         result = json.loads(proc.stdout)
     except (ValueError, UnicodeError) as exc:
@@ -164,8 +161,8 @@ def _routed_bridge(request, *, timeout=14):
     if proc.returncode or result.get("event") == "device_error":
         cause = result.get("reason")
         reason = cause if isinstance(cause, str) and cause in TRANSFER_ERRORS else "device"
-        kind = BridgeUnavailable if reason == "bridge" else ValueError
-        raise kind(TRANSFER_ERRORS[reason])
+        kind = BridgeUnavailable if reason == "bridge" else DeviceProbeError
+        raise kind(reason, TRANSFER_ERRORS[reason])
     return result
 
 
@@ -292,9 +289,7 @@ def command(*args, timeout=12):
     ]
     if proc.returncode or errors:
         if "127.0.0.1:27015" in logs:
-            raise BridgeUnavailable(
-                "Откройте «Устройства Apple» в Windows и подключите iPhone по USB."
-            )
+            raise BridgeUnavailable("bridge", TRANSFER_ERRORS["bridge"])
         raise ValueError("Разблокируйте iPhone и подтвердите доверие компьютеру.")
     return records
 

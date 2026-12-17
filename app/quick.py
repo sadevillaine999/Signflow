@@ -95,7 +95,6 @@ class Installer:
         self.account = ""
         self.passwords: dict[str, str] = {}
         self._remember = False
-        self._restoring = False
         self._login_email = ""
         self._previous_team = None
 
@@ -124,22 +123,21 @@ class Installer:
             return LoginStep("failed", message=str(exc))
         if not request:
             return LoginStep("idle")
-        return self.start_login(request, remember=True, restoring=True)
+        return self.start_login(request, remember=True)
 
-    def start_login(self, request, *, remember, restoring=False):
+    def start_login(self, request, *, remember):
         if self.session:
             request.clear()
             raise ValueError("Аккаунт уже подключён.")
         self._login_email = request["email"]
         self._remember = remember
-        self._restoring = restoring
         self._previous_team = request.get("team")
         try:
             self.session = Session()
         except OSError:
             request.clear()
             self._login_email = ""
-            self._restoring = self._remember = False
+            self._remember = False
             self._previous_team = None
             return LoginStep("failed", message="Не удалось запустить компонент входа.")
         return self.login_step(request)
@@ -163,7 +161,7 @@ class Installer:
                         self.auth_file.unlink(missing_ok=True)
                 except (OSError, ValueError, KeyError):
                     warning = "Вход выполнен. Не удалось сохранить сеанс Windows."
-                self._restoring = self._remember = False
+                self._remember = False
                 self._login_email = ""
                 self._previous_team = None
                 return LoginStep("ready", account=self.account, team=self.team, message=warning)
@@ -186,16 +184,15 @@ class Installer:
             return self.cancel_login("Компонент входа вернул неверный ответ. Попробуйте снова.")
 
     def cancel_login(self, message="Вход отменён."):
-        try:
-            self.logout(forget=self._restoring)
-        except OSError:
-            message = "Не удалось удалить сохранённый сеанс Windows."
+        # Timeout, malformed protocol and generic Apple errors do not prove
+        # the saved token is invalid. Only an explicit sign-out forgets it here.
+        self.logout()
         return LoginStep("failed", message=message)
 
     def logout(self, *, forget=False):
         session, self.session = self.session, None
         self.account = self._login_email = ""
-        self._restoring = self._remember = False
+        self._remember = False
         self._previous_team = None
         self.passwords.clear()
         if session:

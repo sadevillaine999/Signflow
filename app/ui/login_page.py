@@ -1,15 +1,21 @@
 """Native in-window Apple ID credentials, verification and team selection."""
 
 from PySide6.QtCore import QRegularExpression, Qt, Signal
-from PySide6.QtGui import QRegularExpressionValidator
-from PySide6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QVBoxLayout, QWidget
+from PySide6.QtGui import QAccessible, QAccessibleAnnouncementEvent, QColor, QPalette, QRegularExpressionValidator
+from PySide6.QtWidgets import (
+    QCheckBox, QFrame, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QProgressBar, QVBoxLayout, QWidget,
+)
 
-from .widgets import LIGHT, FlowButton, label
+from .widgets import LIGHT, FlowButton, animated, label
 
 
 STYLE = LIGHT + """
 QFrame#loginSheet { background: #f6f7fa; border-radius: 20px; }
 QFrame#loginRule { background: #dce5ee; border: 0; }
+QFrame#loginHelp { background: #edf2f7; border-radius: 10px; }
+QProgressBar#loginProgress { background: #e0eaf4; border: 0; border-radius: 2px; }
+QProgressBar#loginProgress::chunk { background: #3975ab; border-radius: 2px; }
+QFrame#loginQuietProgress { background: #80a9ce; border: 0; border-radius: 2px; }
 QListWidget#appleTeams {
     color: #23384c; background: #ffffff; border: 1px solid #d5dfe9;
     border-radius: 11px; padding: 5px;
@@ -25,6 +31,13 @@ REMEMBER_DETAIL = (
     "Пароль не сохраняется. Windows защищает токен сеанса. При установке Apple может "
     "зарегистрировать iPhone, сертификат и идентификатор приложения."
 )
+
+
+PENDING = {
+    "credentials": "Входим в Apple ID…",
+    "code": "Проверяем код…",
+    "teams": "Подключаем команду…",
+}
 
 
 class LoginPage(QWidget):
@@ -80,7 +93,22 @@ class LoginPage(QWidget):
         self.remember = QCheckBox("Запомнить вход на этом компьютере", self.credentials)
         self.remember.setChecked(True)
         form.addWidget(self.remember)
-        form.addWidget(label(REMEMBER_DETAIL, "muted", self.credentials, wrap=True))
+        self.help_toggle = FlowButton("О входе и данных", self.credentials, style="clear")
+        self.help_toggle.setCheckable(True)
+        self.help_toggle.setFixedHeight(30)
+        self.help_toggle.setMinimumWidth(146)
+        self.help_toggle.setAccessibleName("О входе и данных")
+        self.help_toggle.setAccessibleDescription("Сведения о сервисе входа и сохранении данных Windows.")
+        form.addWidget(self.help_toggle, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.help_panel = QFrame(self.credentials)
+        self.help_panel.setObjectName("loginHelp")
+        help_text = QVBoxLayout(self.help_panel)
+        help_text.setContentsMargins(10, 7, 10, 7)
+        help_text.setSpacing(5)
+        help_text.addWidget(label(DISCLOSURE, "muted", self.help_panel, wrap=True))
+        help_text.addWidget(label(REMEMBER_DETAIL, "muted", self.help_panel, wrap=True))
+        form.addWidget(self.help_panel)
+        self.help_toggle.toggled.connect(self._display_help)
         body.addWidget(self.credentials)
 
         self.code = QLineEdit(self.sheet)
@@ -89,6 +117,10 @@ class LoginPage(QWidget):
         self.code.setInputMethodHints(Qt.InputMethodHint.ImhDigitsOnly | Qt.InputMethodHint.ImhSensitiveData)
         self.code.setMaxLength(6)
         self.code.setValidator(QRegularExpressionValidator(QRegularExpression("[0-9]{6}"), self))
+        for field in (self.secret, self.code):
+            palette = field.palette()
+            palette.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.PlaceholderText, QColor("#53687e"))
+            field.setPalette(palette)
         body.addWidget(self.code)
 
         self.teams = QListWidget(self.sheet)
@@ -100,6 +132,17 @@ class LoginPage(QWidget):
 
         self.status = label("", "muted", self.sheet, wrap=True)
         body.addWidget(self.status)
+        self.progress = QProgressBar(self.sheet)
+        self.progress.setObjectName("loginProgress")
+        self.progress.setRange(0, 0)
+        self.progress.setTextVisible(False)
+        self.progress.setFixedHeight(5)
+        self.progress.setAccessibleName("Вход выполняется")
+        body.addWidget(self.progress)
+        self.static_progress = QFrame(self.sheet)
+        self.static_progress.setObjectName("loginQuietProgress")
+        self.static_progress.setFixedHeight(5)
+        body.addWidget(self.static_progress)
         rule = QFrame(self.sheet)
         rule.setObjectName("loginRule")
         rule.setFixedHeight(1)
@@ -135,21 +178,43 @@ class LoginPage(QWidget):
         self.email.setText("")
         self.teams.clear()
         self.remember.setChecked(True)
+        self.help_toggle.setChecked(False)
         self.show_credentials(focus=False)
 
+    def _display_help(self, expanded):
+        self.help_toggle.setText("Скрыть сведения" if expanded else "О входе и данных")
+        self.help_panel.setVisible(expanded and self.stage == "credentials" and not self.working)
+
+    def _display_progress(self):
+        motion = self.working and animated()
+        self.progress.setVisible(motion)
+        self.static_progress.setVisible(self.working and not motion)
+
     def _feedback(self, message="", *, error=False):
+        changed = self.status.text() != message
         self.status.setText(message)
-        self.status.setStyleSheet("color: #8d3c31;" if error else "")
+        self.status.setStyleSheet(
+            "color: #8d3c31;" if error else "color: #274c70; font-weight: 600;" if self.working else ""
+        )
         self.status.setVisible(bool(message))
+        if changed and message and QAccessible.isActive():
+            event = QAccessibleAnnouncementEvent(self.status, message)
+            event.setPoliteness(QAccessible.AnnouncementPoliteness.Polite)
+            QAccessible.updateAccessibility(event)
 
     def _show_stage(self, stage, title, lead, action, field, *, focus=True, error=""):
         self.stage, self.working = stage, False
         self.title.setText(title)
         self.lead.setText(lead)
+        self.lead.setVisible(bool(lead))
         self.submit.setText(action)
+        self.secret.setPlaceholderText("")
+        self.code.setPlaceholderText("")
         self.credentials.setVisible(stage == "credentials")
         self.code.setVisible(stage == "code")
         self.teams.setVisible(stage == "teams")
+        self._display_help(self.help_toggle.isChecked())
+        self._display_progress()
         self._feedback(error, error=bool(error))
         self._controls()
         if focus:
@@ -158,7 +223,7 @@ class LoginPage(QWidget):
     def show_credentials(self, error="", *, focus=True):
         self.scrub()
         self.teams.clear()
-        self._show_stage("credentials", "Вход в Apple ID", DISCLOSURE, "Войти",
+        self._show_stage("credentials", "Вход в Apple ID", "", "Войти",
                          self.secret if error and self.email.text().strip() else self.email,
                          focus=focus, error=error)
 
@@ -180,9 +245,16 @@ class LoginPage(QWidget):
         self._show_stage("teams", "Команда разработчика", "Выберите команду для подписи и установки.",
                          "Продолжить", self.teams)
 
-    def set_working(self, message):
+    def set_working(self, message, *, submitted=False):
         self.scrub()
         self.working = True
+        self.submit.setText("Подождите")
+        if submitted and self.stage == "credentials":
+            self.secret.setPlaceholderText("Пароль введён")
+        elif submitted and self.stage == "code":
+            self.code.setPlaceholderText("Код введён")
+        self._display_help(self.help_toggle.isChecked())
+        self._display_progress()
         self._feedback(message)
         self._controls()
 

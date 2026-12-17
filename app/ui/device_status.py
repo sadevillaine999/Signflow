@@ -62,6 +62,10 @@ class WifiContinuity:
         self.misses += 1
         if self.state == "idle":
             return "offline"
+        if self.state == "fault":
+            # A successful empty probe supersedes the earlier error. No current
+            # wireless route is available to justify a continuity window.
+            self.state = "offline"
         if self.state == "ready":
             self.state, self.deadline = "checking", now + WINDOW_SECONDS
         elif self.misses >= 2:

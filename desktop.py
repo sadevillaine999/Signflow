@@ -13,7 +13,7 @@ from PySide6.QtGui import QFont, QFontDatabase, QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from app import apple, usb
-from app.ui.main_window import HOME_ACTION_HEIGHT, HOME_PRIMARY_WIDTH, MainWindow
+from app.ui.main_window import HOME_ACTION_HEIGHT, HOME_PICK_HEIGHT, HOME_PICK_WIDTH, MainWindow
 
 
 def image_path():
@@ -91,9 +91,9 @@ def self_check(output: Path):
                         or settings.isWindow() or settings.window() is not window
                         or settings.tree.rowCount() != 0
                         or any(w.isVisible() and w is not window for w in app.topLevelWidgets())
-                        or window.primary.height() != HOME_ACTION_HEIGHT
+                        or window.primary.height() != HOME_PICK_HEIGHT
                         or window.replace.height() != HOME_ACTION_HEIGHT
-                        or window.primary.width() < HOME_PRIMARY_WIDTH):
+                        or window.primary.width() < HOME_PICK_WIDTH):
                     raise RuntimeError("The embedded Settings page or Home button size is wrong.")
                 window.navigate_home()
                 home_size = [window.primary.width(), window.primary.height()]

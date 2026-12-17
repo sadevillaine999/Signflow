@@ -192,6 +192,8 @@ def test_device_chip_is_passive_and_no_hero_copy_remains(native, pump, monkeypat
     assert window.connection.width() >= window.connection.fontMetrics().horizontalAdvance(window.connection.text())
     chip_pos = chip.mapTo(window, QPoint(0, 0))
     action_pos = window.primary.mapTo(window, QPoint(0, 0))
+    assert (window.primary.width(), window.primary.height()) == (264, 48)
+    assert abs(action_pos.x() + window.primary.width() / 2 - window.width() / 2) <= 2
     assert chip_pos.y() + chip.height() < action_pos.y()
     assert action_pos.y() + window.primary.height() < window.height()
     row = window.device_row
@@ -242,8 +244,14 @@ def test_history_stays_in_main_shell_and_escape_restores_navigation(native, qapp
     assert "кириллическое" in title and len(title) > 40
     QTest.keyClick(history.carousel.back_button, Qt.Key.Key_Escape)
     pump(lambda: history.key is None and scrollbar.value() == y)
-    assert history.cards[12][1].hasFocus()
-    QTest.keyClick(history.cards[12][1], Qt.Key.Key_Escape)
+    card, link = history.cards[12]
+    assert link.hasFocus() and card.keyboard_focus
+    QTest.keyClick(link, Qt.Key.Key_Return)
+    assert history.key == 12
+    mouse(history.carousel.back_button)
+    pump(lambda: history.key is None and scrollbar.value() == y)
+    assert link.hasFocus() and not card.keyboard_focus
+    QTest.keyClick(link, Qt.Key.Key_Escape)
     assert window.pages.currentWidget() is window.home_page
     assert window.history_button.hasFocus()
     assert {widget for widget in qapp.topLevelWidgets() if widget.isVisible()} == before

@@ -11,13 +11,13 @@ from PySide6.QtWidgets import (
     QMainWindow, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from .. import certificates
+from .. import certificates, usb
 from ..desktop import Window
 from ..quick import Installer
 from .device_status import WifiContinuity
 from .jobs import Jobs, error_message
 from .library import Library
-from .login_page import LoginPage
+from .login_page import PENDING, LoginPage
 from .logout import LogoutPage
 from .phone import Horizon, PhoneView
 from .widgets import FlowButton, image, label
@@ -31,10 +31,6 @@ QFrame#deviceChip[ready="true"][link="wifi"] { background-color: #244763; border
 QLabel#deviceCaption { color: #e8f0f8; font-size: 13px; font-weight: 600; }
 QFrame#deviceChip[ready="true"] QLabel#deviceCaption { color: #d7f0e9; }
 QFrame#deviceChip[ready="true"][link="wifi"] QLabel#deviceCaption { color: #d9edff; }
-QLabel#accountBadge {
-    background-color: #172f48; border: 1px solid #3c5974; border-radius: 12px;
-    color: #d0e0ec; padding: 2px 8px; font-size: 12px;
-}
 QFrame#fileSummary { background-color: #172d44; border: 1px solid #45627e; border-radius: 13px; }
 QLabel#fileSelection { color: #f0f6fc; font-size: 14px; font-weight: 600; }
 QLabel#fileInfo { color: #c3d6e7; font-size: 12px; }
@@ -51,10 +47,16 @@ WIFI_UNVERIFIED = "Связь по Wi‑Fi не подтверждена"
 WIFI_READY = "iPhone подключён по Wi‑Fi"
 NO_PHONE = "iPhone не подключён"
 PROBE_FAILED = "Нет связи с iPhone"
+BRIDGE_UNAVAILABLE = "Служба Apple недоступна"
+BRIDGE_HINT = "Откройте «Устройства Apple» и проверьте, видит ли приложение iPhone."
+HELPER_UNAVAILABLE = "Ошибка проверки iPhone"
+HELPER_HINT = "Перезапустите Signflow. Если ошибка повторится, переустановите Signflow."
 WRONG_PHONE = "Обнаружен другой iPhone"
 WIFI_WAIT_HINT = "Установка будет доступна, когда Signflow подтвердит связь с тем же iPhone."
 HOME_ACTION_HEIGHT = 44
 HOME_PRIMARY_WIDTH = 156
+HOME_PICK_HEIGHT = 48
+HOME_PICK_WIDTH = 264
 POLL_MS = 3000
 
 
@@ -180,9 +182,6 @@ class MainWindow(QMainWindow):
         self.wifi_toggle.setAccessibleDescription(" ".join(WIFI_HINT.splitlines()))
         self.wifi_toggle.clicked.connect(self._set_wifi_enabled)
         device_layout.addWidget(self.wifi_toggle)
-        self.account_badge = label("Apple ID подключён", "accountBadge", self.device_row)
-        self.account_badge.setFixedHeight(26)
-        device_layout.addWidget(self.account_badge, alignment=Qt.AlignmentFlag.AlignVCenter)
         copy_layout.addWidget(self.device_row, alignment=Qt.AlignmentFlag.AlignHCenter)
 
         self.selection_card = QFrame(self.controls)
@@ -215,7 +214,7 @@ class MainWindow(QMainWindow):
         actions.setSpacing(8)
         actions.addStretch(1)
         self.primary = FlowButton("Выбрать IPA", self, style="primary")
-        self.primary.setFixedHeight(HOME_ACTION_HEIGHT)
+        self.primary.setFixedHeight(HOME_PICK_HEIGHT)
         self.primary.clicked.connect(self._primary)
         actions.addWidget(self.primary)
         self.replace = FlowButton("Заменить IPA", self, style="quiet")
@@ -317,14 +316,14 @@ class MainWindow(QMainWindow):
         self.wifi_toggle.set_tone("nav" if self._wifi_enabled else "quiet")
         self.device_chip.setToolTip(self.device_details)
         self.connection.setText(self.device_caption)
-        # Refit immediately on device-state changes, including before the next layout pass.
+        # Keep both items on the same axis across wired, wireless and pending labels.
         margins = self.device_chip.layout().contentsMargins()
         icon_and_padding = self.device_icon.width() + self.device_chip.layout().spacing() + margins.left() + margins.right()
-        chip_text_width = self.connection.sizeHint().width()
-        if wifi_present:
-            metrics = self.connection.fontMetrics()
-            chip_text_width = max(chip_text_width, *(metrics.horizontalAdvance(text) for text in
-                (WIFI_READY, WIFI_CHECKING, WIFI_UNVERIFIED, NO_PHONE, PROBE_FAILED, WRONG_PHONE)))
+        metrics = self.connection.fontMetrics()
+        chip_text_width = max(metrics.horizontalAdvance(text) for text in
+            (WIFI_READY, WIFI_CHECKING, WIFI_UNVERIFIED, NO_PHONE, PROBE_FAILED, WRONG_PHONE,
+             BRIDGE_UNAVAILABLE, HELPER_UNAVAILABLE,
+             "Поиск iPhone…", "iPhone подключён", "USB не проверяется"))
         self.device_chip.setFixedWidth(chip_text_width + icon_and_padding + 3)
         self.connection.setAccessibleDescription(self.device_details)
         self._resize_nav()
@@ -332,7 +331,6 @@ class MainWindow(QMainWindow):
         self.account.setAccessibleName("Выйти из Apple ID" if self.service.team else "Войти в Apple ID")
         self.account.setToolTip(self.service.account or "Использовать Apple ID для подписи")
         self.cert.setVisible(bool(self.service.team))
-        self.account_badge.setVisible(bool(self.service.team))
         self.cert.setEnabled(enabled)
         self.settings_button.setEnabled(enabled or (
             self.settings is not None and self.settings.busy and not self._closing
@@ -347,7 +345,10 @@ class MainWindow(QMainWindow):
         self.status.setVisible(bool(self.message))
         install = self.path is not None and not self.confirmed
         self.primary.setText("Установить на iPhone" if install else ("Выбрать другой IPA" if self.confirmed else "Выбрать IPA"))
-        self.primary.setMinimumWidth(max(HOME_PRIMARY_WIDTH, self.primary.fontMetrics().horizontalAdvance(self.primary.text()) + 28))
+        action_height = HOME_ACTION_HEIGHT if install else HOME_PICK_HEIGHT
+        self.primary.setFixedHeight(action_height)
+        action_width = HOME_PRIMARY_WIDTH if install else HOME_PICK_WIDTH
+        self.primary.setMinimumWidth(max(action_width, self.primary.fontMetrics().horizontalAdvance(self.primary.text()) + 28))
         self.primary.setEnabled(enabled and (not install or connected and not verifying))
         self.primary.setToolTip(
             WIFI_WAIT_HINT if install and verifying else self.device_details if install and not connected
@@ -456,10 +457,16 @@ class MainWindow(QMainWindow):
             phone = future.result()
         except Exception as exc:
             self._wifi.fail()
-            self.device_caption = PROBE_FAILED
-            self.device_details = error_message(
-                exc, WIFI_HINT if self._wifi_enabled else "Не удалось проверить USB. Проверьте «Устройства Apple» и кабель."
-            )
+            reason = exc.reason if isinstance(exc, usb.DeviceProbeError) else None
+            if reason == "bridge":
+                self.device_caption, self.device_details = BRIDGE_UNAVAILABLE, BRIDGE_HINT
+            elif reason == "helper":
+                self.device_caption, self.device_details = HELPER_UNAVAILABLE, HELPER_HINT
+            else:
+                self.device_caption = PROBE_FAILED
+                self.device_details = error_message(
+                    exc, WIFI_HINT if self._wifi_enabled else "Не удалось проверить USB. Проверьте «Устройства Apple» и кабель."
+                )
         else:
             route = phone.get("ConnectionType") if isinstance(phone, dict) else None
             udid = phone.get("Udid") if isinstance(phone, dict) else None
@@ -642,8 +649,8 @@ class MainWindow(QMainWindow):
         if self.busy or self._closing or not self.login_open or self.login_page.stage != stage:
             request.clear()
             return
-        message = "Подключаемся к Apple…"
-        self.login_page.set_working(message)
+        message = PENDING[stage]
+        self.login_page.set_working(message, submitted=True)
         self._begin("login", message)
 
         def work():
@@ -947,8 +954,8 @@ class MainWindow(QMainWindow):
             return
         if self.busy:
             if self.login_open:
-                self.login_page.set_working("Дождитесь ответа Apple, прежде чем закрыть Signflow.")
-            elif self.settings is not None and self.pages.currentWidget() is self.settings:
+                return  # The visible pending state already explains why the request cannot be interrupted.
+            if self.settings is not None and self.pages.currentWidget() is self.settings:
                 self.settings.show_wait()
             else:
                 self._status("Дождитесь окончания операции, прежде чем закрыть Signflow.")

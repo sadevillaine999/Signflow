@@ -103,6 +103,28 @@ def test_default_usb_uses_exact_mux_and_ignores_network(subprocess_script):
     assert probe() == phone(PHONE, "USB")
 
 
+@pytest.mark.parametrize("wifi", [False, True])
+@pytest.mark.parametrize("reason,exception,raw,code", [
+    ("bridge", usb.BridgeUnavailable, {"event": "device_error", "reason": "bridge"}, 1),
+    ("helper", usb.DeviceProbeError, FileNotFoundError("synthetic private path"), 0),
+    ("probe_timeout", usb.DeviceProbeError, subprocess.TimeoutExpired("synthetic", 14), 0),
+])
+def test_probe_failure_is_not_an_empty_list_and_never_opens_apple(
+    subprocess_script, wifi, reason, exception, raw, code,
+):
+    cases, _ = subprocess_script
+    probe = usb.DeviceProbe()
+    probe.set_wifi_enabled(wifi)
+    query = {"action": "list"} if wifi else {"action": "list", "usb_only": True}
+    cases.append((query, raw, code))
+    with pytest.raises(exception) as raised:
+        probe()
+    assert raised.value.reason == reason
+    assert str(raised.value) == usb.TRANSFER_ERRORS[reason]
+    discover(cases, usb_only=not wifi)
+    assert probe() is None
+
+
 def test_off_with_dual_alias_uses_exact_cable_install(subprocess_script, tmp_path):
     cases, _ = subprocess_script
     source = local_ipa(tmp_path)

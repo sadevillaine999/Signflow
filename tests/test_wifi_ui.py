@@ -2,7 +2,8 @@ from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from PySide6.QtCore import Qt
+import pytest
+from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 
 from app.quick import Installer
@@ -120,4 +121,50 @@ def test_old_inflight_probe_cannot_restore_ready_during_wifi_change(native, pump
     pump(lambda: controller.probe.call_count >= 2 and window.connection.text() == "iPhone не подключён")
     assert window.phone is None and window.device_chip.property("ready") is False
     assert controller.set_requests == [True]
+    controller.execute.assert_not_called()
+
+
+@pytest.mark.parametrize("wifi", [False, True])
+@pytest.mark.parametrize("dimensions", [(568, 560), (1280, 720)])
+def test_bridge_and_helper_faults_are_not_empty_device_lists(native, pump, tmp_path, wifi, dimensions):
+    from app import usb
+    from app.ui.main_window import (
+        BRIDGE_HINT, BRIDGE_UNAVAILABLE, HELPER_HINT, HELPER_UNAVAILABLE, NO_PHONE, PROBE_FAILED,
+    )
+
+    controller = SimulatedController(tmp_path / "bridge-profile")
+    window = native(monitor_device=True, installer=controller)
+    window.resize(*dimensions)
+    pump(lambda: window.phone == PHONE)
+    if wifi:
+        controller.probe.return_value = NETWORK
+        click(window.wifi_toggle)
+        pump(lambda: window.phone == NETWORK and window.wifi_toggle.isChecked())
+    assert window.select(ipa(tmp_path / "bridge-test.ipa"))
+    pump(lambda: not window.busy and window.primary.isEnabled())
+    row = window.device_row
+    width = row.width()
+
+    for failure, caption, hint in (
+        (usb.BridgeUnavailable("bridge", "bridge detail"), BRIDGE_UNAVAILABLE, BRIDGE_HINT),
+        (usb.DeviceProbeError("helper", "helper detail"), HELPER_UNAVAILABLE, HELPER_HINT),
+        (usb.DeviceProbeError("probe_timeout", usb.TRANSFER_ERRORS["probe_timeout"]),
+         PROBE_FAILED, usb.TRANSFER_ERRORS["probe_timeout"]),
+        (None, NO_PHONE, None),
+    ):
+        controller.probe.side_effect = failure
+        controller.probe.return_value = None
+        window.poll_timer.start(0)
+        pump(lambda: window.connection.text() == caption)
+        assert window.phone is None and not window.primary.isEnabled()
+        assert window.device_chip.property("ready") is False
+        assert window._wifi.deadline is None
+        assert row.width() == width
+        assert abs(row.mapTo(window, QPoint()).x() + row.width() / 2 - window.width() / 2) <= 2
+        assert window.connection.width() >= window.connection.fontMetrics().horizontalAdvance(caption)
+        if hint:
+            assert window.device_chip.toolTip() == hint
+            assert window.primary.toolTip() == hint
+        else:
+            assert window.device_chip.toolTip() not in (BRIDGE_HINT, HELPER_HINT)
     controller.execute.assert_not_called()
