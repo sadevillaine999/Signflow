@@ -55,13 +55,10 @@ def native(qapp, pump, tmp_path):
     yield window
 
     for window in windows:
-        if window.library:
-            window.library.reject()
+        window.navigate_home()
         if window.settings:
             pump(lambda: not window.settings.busy)
             window.settings.reject()
-        if window.cert_dialog:
-            window.cert_dialog.reject()
         pump(lambda: not window.busy)
         window.close()
         pump(lambda: window._exit_ready)

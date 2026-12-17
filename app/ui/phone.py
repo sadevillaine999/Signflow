@@ -134,6 +134,7 @@ class PhoneView(QAbstractButton):
         self._drag = None
         self._dragged = False
         self._distance = 0.
+        self._keyboard_focus = False
         self._notice = ""
         self._selected = False
         self._ready = False
@@ -209,8 +210,23 @@ class PhoneView(QAbstractButton):
             return super().keyPressEvent(event)
         event.accept()
 
+    def focusInEvent(self, event):
+        self._keyboard_focus = event.reason() in (
+            Qt.FocusReason.TabFocusReason, Qt.FocusReason.BacktabFocusReason,
+            Qt.FocusReason.ShortcutFocusReason,
+        )
+        self.update()
+        super().focusInEvent(event)
+
+    def focusOutEvent(self, event):
+        self._keyboard_focus = False
+        self.update()
+        super().focusOutEvent(event)
+
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
+            self._keyboard_focus = False
+            self.update()
             self._motion.stop()
             self.setFocus(Qt.FocusReason.MouseFocusReason)
             self._drag, self._dragged, self._distance = event.position(), False, 0.
@@ -454,8 +470,15 @@ class PhoneView(QAbstractButton):
         if face < 0:
             self._camera(painter)
         self._port(painter)
-        if self.hasFocus() and self._drag is None:
-            painter.setPen(QPen(QColor("#c1e3ff"), 1.5))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            z = 4.7 if face >= 0 else -4.7
-            painter.drawPolygon(QPolygonF([self.point(x * 1.035, y * 1.021, z) for x, y in BODY]))
+        if self._keyboard_focus and self.hasFocus() and self._drag is None:
+            # Focus belongs to keyboard operation, not to the phone's hardware finish.
+            points = QPolygonF([self.point(x, y, z) for x, y in BODY for z in (-4.15, 4.15)])
+            bounds = points.boundingRect().adjusted(-8, -8, 8, 8)
+            painter.setPen(QPen(QColor("#f5f4ed"), 1.5))
+            length = min(9., bounds.width() * .28, bounds.height() * .28)
+            for x, y, dx, dy in (
+                (bounds.left(), bounds.top(), 1, 1), (bounds.right(), bounds.top(), -1, 1),
+                (bounds.left(), bounds.bottom(), 1, -1), (bounds.right(), bounds.bottom(), -1, -1),
+            ):
+                painter.drawLine(QPointF(x, y), QPointF(x + length * dx, y))
+                painter.drawLine(QPointF(x, y), QPointF(x, y + length * dy))

@@ -59,7 +59,7 @@ def test_native_entry_empty_library_search_grouping_and_back_position(native, qa
     QTest.keyClick(history.carousel.back_button, Qt.Key.Key_Escape)
     pump(lambda: history.key is None and scrollbar.value() == expected)
     assert history.stack.currentWidget() is history.grid_scroll
-    history.reject()
+    window.navigate_home()
 
 
 @pytest.mark.parametrize("width", [850, 588, 453])
@@ -116,7 +116,7 @@ def test_carousel_cards_arrows_align_and_drag_commits_selection(qapp, pump, monk
     QTest.keyClick(rail.back_button, Qt.Key.Key_Right)
     assert rail.current == new + 1 and dialog.key == rail.keys[new + 1]
     pump(lambda: rail.track.value() == rail.target(new + 1))
-    dialog.reject()
+    dialog.close()
 
 
 def test_single_file_has_no_track_or_arrows_reduced_motion_is_instant(qapp, monkeypatch):
@@ -133,7 +133,7 @@ def test_single_file_has_no_track_or_arrows_reduced_motion_is_instant(qapp, monk
     rail.select(9)
     assert rail.animation.state() == rail.animation.State.Stopped
     assert rail.track.value() == rail.target(9) and dialog.key == 9
-    dialog.reject()
+    dialog.close()
 
 
 def test_phone_projections_keep_back_lenses_and_bottom_port(native, qapp):
@@ -209,3 +209,49 @@ def test_device_chip_is_passive_and_no_hero_copy_remains(native, pump, monkeypat
     assert window.device_chip.property("ready") is False
     assert window.device_chip.toolTip() == str(result[0])
     assert window.status.isHidden()
+
+def test_history_stays_in_main_shell_and_escape_restores_navigation(native, qapp, pump):
+    window = native()
+    window.resize(568, 560)
+    before = {widget for widget in qapp.topLevelWidgets() if widget.isVisible()}
+    window.rows = records(30)
+    mouse(window.history_button)
+    history = window.library
+    assert window.pages.currentWidget() is history
+    assert history.window() is window and not history.isWindow()
+    assert window.windowTitle() == "Signflow"
+    assert at_home_width(history) and history.summary.sizeHint().width() <= history.summary.width()
+    assert history.search.hasFocus()
+    pump(lambda: history.grid_scroll.verticalScrollBar().maximum() > 0)
+    scrollbar = history.grid_scroll.verticalScrollBar()
+    scrollbar.setValue(350)
+    y = scrollbar.value()
+    history.open_file(12)
+    assert history.carousel.back_button.hasFocus()
+    title = history.file_list()[12][1]
+    assert "кириллическое" in title and len(title) > 40
+    QTest.keyClick(history.carousel.back_button, Qt.Key.Key_Escape)
+    pump(lambda: history.key is None and scrollbar.value() == y)
+    assert history.cards[12].hasFocus()
+    QTest.keyClick(history.cards[12], Qt.Key.Key_Escape)
+    assert window.pages.currentWidget() is window.home_page
+    assert window.history_button.hasFocus()
+    assert {widget for widget in qapp.topLevelWidgets() if widget.isVisible()} == before
+    assert qapp.activeModalWidget() is None
+
+
+def at_home_width(history):
+    return history.width() <= history.window().width() and not history.grid_scroll.horizontalScrollBar().isVisible()
+
+
+def test_phone_does_not_show_keyboard_markers_after_pointer_focus(native, qapp):
+    window = native()
+    phone = window.phone_view
+    assert not phone._keyboard_focus
+    window.history_button.setFocus(Qt.FocusReason.OtherFocusReason)
+    phone.setFocus(Qt.FocusReason.TabFocusReason)
+    qapp.processEvents()
+    assert phone.hasFocus() and phone._keyboard_focus
+    QTest.mouseClick(phone, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, phone.rect().center())
+    qapp.processEvents()
+    assert phone.hasFocus() and not phone._keyboard_focus

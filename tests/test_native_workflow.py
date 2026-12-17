@@ -237,8 +237,7 @@ def test_existing_session_and_same_device_reinstall(native, pump, tmp_path, monk
     assert "тот" in window.resign_reason(first) or "который" in window.resign_reason(first)
 
 
-def test_native_advanced_catalog_and_confirmed_certificate_action(native, pump, tmp_path, monkeypatch):
-    from app import certificates
+def test_native_advanced_catalog_and_embedded_certificate_request(native, qapp, pump, tmp_path, monkeypatch):
     from app.desktop import Window
 
     window = native()
@@ -262,16 +261,52 @@ def test_native_advanced_catalog_and_confirmed_certificate_action(native, pump, 
     }
     window.service.session = session
     window._render()
+    before = {widget for widget in qapp.topLevelWidgets() if widget.isVisible()}
     mouse(window.cert)
-    pump(lambda: window.cert_dialog is not None)
-    dialog = window.cert_dialog
-    assert dialog.table.rowCount() == 1 and not dialog.revoke.isEnabled()
-    dialog.table.selectRow(0)
-    assert dialog.revoke.isEnabled()
-    monkeypatch.setattr(certificates, "confirm", lambda *args: False)
-    mouse(dialog.revoke)
+    pump(lambda: window.certificate_page is not None and not window.busy)
+    page = window.certificate_page
+    assert window.pages.currentWidget() is page
+    assert not page.isWindow() and page.window() is window
+    assert {widget for widget in qapp.topLevelWidgets() if widget.isVisible()} == before
+    assert qapp.activeModalWidget() is None
+    session.certificates.assert_called_once_with()
     session.revoke_certificate.assert_not_called()
+    page.back_requested.emit()
+    assert window.pages.currentWidget() is window.home_page
+
+def test_inline_confirm_revoke_then_refresh_failure_and_failed_logout(native, qapp, pump, monkeypatch):
+    from app import certificates
+
+    window = native()
+    serial = "SYNTHETIC-DEVELOPMENT-CERT-92E5A042"
+    session = Mock(team="test-team")
+    session.certificates.side_effect = [
+        {"items": [{"machine": "Signflow test", "issued": 1700000000,
+                    "expires": 1800000000, "serial": serial}],
+         "matched": True, "key": True, "pending": None},
+        ValueError("Synthetic list refresh failure"),
+    ]
+    window.service.session = session
+    window._render()
+    mouse(window.cert)
+    pump(lambda: not window.busy and window.certificate_page is not None)
+    page = window.certificate_page
+    page.rows.selectRow(0)
+    mouse(page.revoke)
+    assert page.confirmation.isVisible() and qapp.activeModalWidget() is None
+    session.revoke_certificate.assert_not_called()
+    mouse(page.perform)
+    pump(lambda: not window.busy)
+    session.revoke_certificate.assert_called_once_with(serial)
+    assert page.summary_title.text() == "Не удалось получить сертификаты"
+    assert "Сертификат отозван." in page.summary_detail.text()
+    assert window.pages.currentWidget() is page
+
+    # A directory simulates an unlink failure without touching any real token.
+    window.service.auth_file.mkdir()
     monkeypatch.setattr(certificates, "confirm", lambda *args: True)
-    mouse(dialog.revoke)
-    pump(lambda: not window.busy and window.cert_dialog is None)
-    session.revoke_certificate.assert_called_once_with("SYNTHETIC-CERT")
+    mouse(window.account)
+    pump(lambda: not window.busy and window.certificate_page is None)
+    assert window.pages.currentWidget() is window.home_page
+    assert not window.service.team and window.message_kind == "error"
+    session.close.assert_called_once()

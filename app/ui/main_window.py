@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QDialog, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
-    QMainWindow, QSizePolicy, QVBoxLayout, QWidget,
+    QMainWindow, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from .. import certificates
@@ -53,8 +53,8 @@ class MainWindow(QMainWindow):
         self.operation = "catalog"
         self.path = self.metadata = self.phone = None
         self.rows = ()
-        self.pending = self.settings = self.cert_dialog = None
-        self.library = None
+        self.settings = None
+        self.library = self.certificate_page = None
         self.confirmed = self.receiving = False
         self.device_caption = "Поиск iPhone…" if monitor_device else "USB не проверяется"
         self.device_details = CONNECT_HINT
@@ -82,7 +82,7 @@ class MainWindow(QMainWindow):
         nav.addWidget(self.account)
         self.cert = FlowButton("Сертификаты", self, style="quiet")
         self.cert.setMinimumWidth(106)
-        self.cert.clicked.connect(lambda: self._certificates())
+        self.cert.clicked.connect(self._open_certificates)
         nav.addWidget(self.cert)
         self.settings_button = FlowButton(parent=self, style="nav", icon="settings")
         self.settings_button.setAccessibleName("Настройки подписи")
@@ -96,15 +96,24 @@ class MainWindow(QMainWindow):
         nav.addWidget(self.history_button)
         root.addLayout(nav)
 
-        root.addStretch(1)
-        self.phone_view = PhoneView(self.sky)
+        self.pages = QStackedWidget(self.sky)
+        self.pages.setObjectName("signflowPages")
+        root.addWidget(self.pages, 1)
+        self.home_page = QWidget(self.pages)
+        self.home_page.setObjectName("homePage")
+        self.pages.addWidget(self.home_page)
+        home = QVBoxLayout(self.home_page)
+        home.setContentsMargins(0, 0, 0, 0)
+        home.setSpacing(8)
+        home.addStretch(1)
+        self.phone_view = PhoneView(self.home_page)
         self.phone_view.setToolTip(
             "Перетащите для поворота. Shift вращает в плоскости, двойной щелчок сбрасывает поворот."
         )
-        root.addWidget(self.phone_view, alignment=Qt.AlignmentFlag.AlignHCenter)
-        root.addSpacing(6)
+        home.addWidget(self.phone_view, alignment=Qt.AlignmentFlag.AlignHCenter)
+        home.addSpacing(6)
 
-        self.controls = QWidget(self.sky)
+        self.controls = QWidget(self.home_page)
         copy_layout = QVBoxLayout(self.controls)
         copy_layout.setContentsMargins(0, 0, 0, 0)
         copy_layout.setSpacing(10)
@@ -142,9 +151,11 @@ class MainWindow(QMainWindow):
         actions.addWidget(self.replace, alignment=Qt.AlignmentFlag.AlignVCenter)
         actions.addStretch(1)
         copy_layout.addLayout(actions)
-        root.addWidget(self.controls, alignment=Qt.AlignmentFlag.AlignHCenter)
-        root.addStretch(2)
+        home.addWidget(self.controls, alignment=Qt.AlignmentFlag.AlignHCenter)
+        home.addStretch(2)
         QShortcut(QKeySequence.StandardKey.Open, self, activated=self.pick)
+        self.page_escape = QShortcut(QKeySequence(Qt.Key.Key_Escape), self, activated=self._escape_page)
+        self.page_escape.setEnabled(False)
         self._resize_layout()
         self._render()
         self.jobs.run(self.service.open, self._opened)
@@ -166,8 +177,9 @@ class MainWindow(QMainWindow):
         self._resize_nav()
 
     def _resize_nav(self):
-        self.account.setText(("Выйти" if self.width() < 660 else "Выйти из Apple ID") if self.service.team
-                             else ("Apple ID" if self.width() < 660 else "Войти в Apple ID"))
+        self.account.setText("Выйти" if self.service.team else (
+            "Apple ID" if self.width() < 660 else "Войти в Apple ID"
+        ))
         self.account.setMinimumWidth(84 if self.width() < 660 else 128)
         self.cert.setMinimumWidth(101 if self.width() < 660 else 112)
 
@@ -217,9 +229,8 @@ class MainWindow(QMainWindow):
         )
         self.replace.setVisible(install)
         self.replace.setEnabled(enabled)
-        self.phone_view.display("Обработка" if self.operation in ("install", "prepare") else
-                                "Подключено" if self.phone and not self.path else "",
-                                selected=self.path is not None or self.receiving, ready=bool(self.phone))
+        self.phone_view.display("Обработка" if self.operation in ("install", "prepare") else "",
+                                selected=self.path is not None or self.receiving)
         self.sky.connected(bool(self.phone))
         if self.library:
             self.library.update_availability()
@@ -332,6 +343,8 @@ class MainWindow(QMainWindow):
     def select(self, path):
         if self.busy or self._closing or not self.catalog_loaded:
             return False
+        if self.pages.currentWidget() is not self.home_page:
+            self.navigate_home()
         self._begin("file", "Проверяем файл IPA…")
 
         def received(future):
@@ -352,6 +365,12 @@ class MainWindow(QMainWindow):
         if self.service.team:
             if not certificates.confirm(self, "Signflow · Выйти из Apple ID?", "Сохранённый вход на этом компьютере будет удалён."):
                 return
+            if self.certificate_page is not None:
+                if self.pages.currentWidget() is self.certificate_page:
+                    self.navigate_home()
+                page, self.certificate_page = self.certificate_page, None
+                self.pages.removeWidget(page)
+                page.deleteLater()
             self._begin("login", "Завершаем сеанс…")
 
             def done(future):
@@ -397,32 +416,80 @@ class MainWindow(QMainWindow):
         else:
             self._finish(step.message, "error" if step.kind == "failed" and step.message != "Вход отменён." else "neutral")
 
-    def _certificates(self, action="list", value=None):
-        if self.busy or not self.service.team:
+    def _switch_page(self, page):
+        self.pages.setCurrentWidget(page)
+        self.page_escape.setEnabled(page is not self.home_page)
+        self.history_button.set_tone("ink" if page is self.library else "nav")
+        self.cert.set_tone("ink" if page is self.certificate_page else "quiet")
+
+    def navigate_home(self):
+        previous = self.pages.currentWidget()
+        self._switch_page(self.home_page)
+        if previous is self.library:
+            self.history_button.setFocus(Qt.FocusReason.OtherFocusReason)
+        elif previous is self.certificate_page and self.cert.isVisible():
+            self.cert.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _escape_page(self):
+        current = self.pages.currentWidget()
+        if current is self.library:
+            self.library.escape()
+        elif current is self.certificate_page and not self.certificate_page.escape():
+            self.navigate_home()
+
+    def _open_certificates(self):
+        if self.busy or not self.service.team or self._closing:
             return
-        self._begin("certificates", "Проверяем сертификаты команды…")
+        if self.certificate_page is None:
+            self.certificate_page = certificates.CertificatePage(self.pages)
+            self.certificate_page.back_requested.connect(self.navigate_home)
+            self.certificate_page.action_requested.connect(self._certificates)
+            self.pages.addWidget(self.certificate_page)
+        self._switch_page(self.certificate_page)
+        self.certificate_page.back.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._certificates()
+
+    def _certificates(self, action="list", value=None):
+        page = self.certificate_page
+        if self.busy or not self.service.team or page is None or self._closing:
+            return
+        if action not in ("list", "revoke", "clear"):
+            return
+        message = {
+            "list": "Проверяем сертификаты команды…",
+            "revoke": "Отзываем выбранный сертификат…",
+            "clear": "Сбрасываем ожидание…",
+        }[action]
+        page.set_loading(message)
+        self._begin("certificates", message)
+
+        def work():
+            data = self.service.certificates(action, value)
+            if action == "list":
+                return data, "", ""
+            notice = "Сертификат отозван." if action == "revoke" else "Ожидание сброшено. Новый запрос не отправлен."
+            try:
+                return self.service.certificates(), notice, ""
+            except Exception:
+                return None, notice, "Не удалось обновить список."
 
         def received(future):
             try:
-                payload = future.result()
+                data, notice, refresh_error = future.result()
             except Exception as exc:
-                self._finish(error_message(exc, "Не удалось проверить сертификаты Apple. Попробуйте снова."), "error")
+                message = error_message(exc, "Не удалось выполнить операцию. Проверьте подключение и повторите.")
+                page.set_error(message)
+                self._finish(message, "error")
                 return
-            if action == "list":
-                self._finish()
-                self.cert_dialog = certificates.show(self, payload, self._certificates)
-                self.cert_dialog.finished.connect(self._forget_cert_dialog)
-            elif action == "revoke":
-                self._finish("Сертификат отозван. Можно повторить установку.")
+            if refresh_error:
+                message = notice + " " + refresh_error
+                page.set_error(message, operation="list")
+                self._finish(message, "error")
             else:
-                self._finish("Ожидание сброшено. Новый запрос пока не отправлен.")
+                page.set_data(data, notice)
+                self._finish(notice, "ok" if notice else "neutral")
 
-        self.jobs.run(lambda: self.service.certificates(action, value), received)
-
-    def _forget_cert_dialog(self, result):
-        dialog, self.cert_dialog = self.cert_dialog, None
-        if dialog is not None:
-            dialog.deleteLater()
+        self.jobs.run(work, received)
 
     def _settings(self):
         if self.busy or not self.catalog_loaded:
@@ -440,13 +507,16 @@ class MainWindow(QMainWindow):
             dialog.deleteLater()
 
     def _history(self):
-        if not self.catalog_loaded:
+        if not self.catalog_loaded or self.operation == "login" or self._closing:
             return
         if self.library is None:
-            self.library = Library(self, self.resign_reason)
+            self.library = Library(self.pages, self.resign_reason)
             self.library.install_requested.connect(self.start_install)
+            self.library.back_requested.connect(self.navigate_home)
+            self.pages.addWidget(self.library)
+        self._switch_page(self.library)
         self.library.set_rows(self.rows)
-        self.library.open()
+        self.library.present()
 
     def resign_reason(self, row):
         if self.busy or self._closing:
@@ -461,8 +531,7 @@ class MainWindow(QMainWindow):
             if reason:
                 self._status(reason, "error")
                 return
-            if self.library:
-                self.library.accept()
+            self.navigate_home()
         elif self.path is None or self.phone is None:
             self._status("Выберите IPA и подключите разблокированный iPhone.", "error")
             return

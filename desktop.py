@@ -57,15 +57,17 @@ def self_check(output: Path):
                 window._history()
                 app.processEvents()
                 capture = window.library.grab()
-                if capture.isNull() or window.library.stack.currentWidget() is not window.library.empty:
-                    raise RuntimeError("The native empty library didn't paint.")
-                window.library.accept()
+                if (capture.isNull() or window.pages.currentWidget() is not window.library
+                        or window.library.isWindow() or window.library.stack.currentWidget() is not window.library.empty):
+                    raise RuntimeError("The embedded native library didn't paint.")
+                window.navigate_home()
                 report = {
                     "native": True, "application": app.applicationName(),
                     "title": window.windowTitle(), "qt": qVersion(), "pyside": pyside_version,
                     "icons": icon, "helpers_present": helper, "catalog_migrated": window.catalog_loaded,
                     "profile": "temporary", "usb_checked": False, "apple_login_checked": False,
-                    "library_state": "empty", "render_size": [capture.width(), capture.height()],
+                    "library_state": "empty", "history_embedded": True,
+                    "render_size": [capture.width(), capture.height()],
                 }
                 with output.open("x", encoding="utf-8") as file:
                     json.dump(report, file, ensure_ascii=False, indent=2)
