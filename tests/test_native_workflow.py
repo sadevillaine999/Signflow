@@ -90,7 +90,7 @@ def test_real_window_ipa_drop_usb_verify_and_history(native, pump, tmp_path, mon
         assert len(rows) == 1
         assert rows[0].source_name == test_file.name
         assert rows[0].device == history.fingerprint(PHONE["Udid"])
-        assert "подтверждена" in window.title.text()
+        assert "подтверждена" in window.status.text()
     else:
         assert not rows
         assert "версию" in window.status.text() and window.message_kind == "error"
@@ -100,7 +100,7 @@ def test_device_absence_and_bad_ipa_do_not_start_install(native, pump, tmp_path,
     bridge = Mock(return_value=[{"deviceList": []}])
     monkeypatch.setattr(usb, "command", bridge)
     window = native(monitor_device=True)
-    pump(lambda: "не подключён" in window.connection.text())
+    pump(lambda: window.connection.text() == "iPhone не подключён")
     corrupt = tmp_path / "broken.ipa"
     corrupt.write_bytes(b"not an IPA")
     assert window.select(corrupt)

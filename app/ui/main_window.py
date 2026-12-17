@@ -3,9 +3,9 @@
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QKeySequence, QShortcut
+from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QDialog, QFileDialog, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
+    QDialog, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLabel, QLineEdit,
     QMainWindow, QSizePolicy, QVBoxLayout, QWidget,
 )
 
@@ -16,17 +16,20 @@ from .dialogs import Code, Login, Team
 from .jobs import Jobs, error_message
 from .library import Library
 from .phone import Horizon, PhoneView
-from .widgets import FlowButton, label
+from .widgets import FlowButton, image, label
 
 
 MAIN_STYLE = """
 QLabel#wordmark { color: #f9fbff; }
-QLabel#tag { color: #d3e2f1; font-size: 13px; font-weight: 600; }
-QLabel#hero { color: #fbfcff; }
-QLabel#hint { color: #deeaf5; font-size: 16px; }
+QFrame#deviceChip { background-color: #284157; border: 1px solid #536e84; border-radius: 16px; }
+QFrame#deviceChip[ready="true"] { background-color: #234946; border-color: #4a746b; }
+QLabel#deviceCaption { color: #e8f0f8; font-size: 13px; font-weight: 600; }
+QFrame#deviceChip[ready="true"] QLabel#deviceCaption { color: #d7f0e9; }
+QLabel#fileSelection { color: #e8f0f8; font-size: 14px; }
 QLabel#feedback { color: #d5e6f4; font-size: 13px; }
-QLabel#footer { color: #b7c9dc; font-size: 12px; }
 """
+CONNECT_HINT = "Подключите iPhone по USB, разблокируйте и нажмите «Доверять»."
+
 
 
 class MainWindow(QMainWindow):
@@ -53,8 +56,8 @@ class MainWindow(QMainWindow):
         self.pending = self.settings = self.cert_dialog = None
         self.library = None
         self.confirmed = self.receiving = False
-        self.device_caption = "USB · Поиск iPhone" if monitor_device else "USB · Проверка отключена"
-        self.device_details = "Подключите iPhone по USB, разблокируйте и нажмите «Доверять» на телефоне."
+        self.device_caption = "Поиск iPhone…" if monitor_device else "USB не проверяется"
+        self.device_details = CONNECT_HINT
         self.message = "Открываем библиотеку…"
         self.message_kind = "neutral"
 
@@ -62,7 +65,7 @@ class MainWindow(QMainWindow):
         self.sky.setStyleSheet(MAIN_STYLE)
         self.setCentralWidget(self.sky)
         root = QVBoxLayout(self.sky)
-        root.setContentsMargins(34, 20, 34, 14)
+        root.setContentsMargins(28, 20, 28, 28)
         root.setSpacing(8)
         nav = QHBoxLayout()
         nav.setSpacing(8)
@@ -93,27 +96,39 @@ class MainWindow(QMainWindow):
         nav.addWidget(self.history_button)
         root.addLayout(nav)
 
+        root.addStretch(1)
         self.phone_view = PhoneView(self.sky)
-        self.phone_view.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
-        self.phone_view.setMaximumWidth(590)
-        root.addWidget(self.phone_view, 1, Qt.AlignmentFlag.AlignHCenter)
-        copy = QWidget(self.sky)
-        copy.setMaximumWidth(680)
-        copy.setMinimumWidth(410)
-        copy.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        copy_layout = QVBoxLayout(copy)
-        copy_layout.setContentsMargins(5, 0, 5, 0)
-        copy_layout.setSpacing(7)
-        self.connection = label("", "tag")
-        self.title = label("", "hero", wrap=True)
-        self.hint = label("", "hint", wrap=True)
-        self.status = label("", "feedback", wrap=True)
-        self.status.setMinimumHeight(20)
-        for widget in (self.connection, self.title, self.hint, self.status):
-            widget.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            copy_layout.addWidget(widget)
-        self.hint.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.hint.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.phone_view.setToolTip(
+            "Перетащите для поворота. Shift вращает в плоскости, двойной щелчок сбрасывает поворот."
+        )
+        root.addWidget(self.phone_view, alignment=Qt.AlignmentFlag.AlignHCenter)
+        root.addSpacing(6)
+
+        self.controls = QWidget(self.sky)
+        copy_layout = QVBoxLayout(self.controls)
+        copy_layout.setContentsMargins(0, 0, 0, 0)
+        copy_layout.setSpacing(10)
+        self.device_chip = QFrame(self.controls)
+        self.device_chip.setObjectName("deviceChip")
+        self.device_chip.setFixedHeight(32)
+        self.device_chip.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        chip_layout = QHBoxLayout(self.device_chip)
+        chip_layout.setContentsMargins(10, 0, 12, 0)
+        chip_layout.setSpacing(7)
+        self.device_icon = QLabel(self.device_chip)
+        self.device_icon.setFixedSize(16, 16)
+        self.connection = label("", "deviceCaption", self.device_chip)
+        chip_layout.addWidget(self.device_icon)
+        chip_layout.addWidget(self.connection)
+        copy_layout.addWidget(self.device_chip, alignment=Qt.AlignmentFlag.AlignHCenter)
+
+        self.selection = label("", "fileSelection", self.controls)
+        self.selection.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.selection.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        copy_layout.addWidget(self.selection)
+        self.status = label("", "feedback", self.controls, wrap=True)
+        self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        copy_layout.addWidget(self.status)
         actions = QHBoxLayout()
         actions.setSpacing(8)
         actions.addStretch(1)
@@ -127,13 +142,10 @@ class MainWindow(QMainWindow):
         actions.addWidget(self.replace, alignment=Qt.AlignmentFlag.AlignVCenter)
         actions.addStretch(1)
         copy_layout.addLayout(actions)
-        root.addWidget(copy, 0, Qt.AlignmentFlag.AlignHCenter)
-        root.addSpacing(8)
-        footer = label("Вращайте мышью · Shift для поворота в плоскости · Двойной щелчок для сброса", "footer", wrap=True)
-        footer.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        root.addWidget(footer)
+        root.addWidget(self.controls, alignment=Qt.AlignmentFlag.AlignHCenter)
+        root.addStretch(2)
         QShortcut(QKeySequence.StandardKey.Open, self, activated=self.pick)
-        self._resize_copy()
+        self._resize_layout()
         self._render()
         self.jobs.run(self.service.open, self._opened)
 
@@ -143,27 +155,47 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
-        if hasattr(self, "title"):
-            self._resize_copy()
+        if hasattr(self, "controls"):
+            self._resize_layout()
 
-    def _resize_copy(self):
-        font = QFont("Segoe UI")
-        font.setPixelSize(max(30, min(58, round(min(self.height() * .072, self.width() * .072)))))
-        font.setWeight(QFont.Weight.DemiBold)
-        self.title.setFont(font)
-        available = max(410, min(680, self.width() - 68))
-        self.title.parentWidget().setFixedWidth(available)
+    def _resize_layout(self):
+        self.controls.setFixedWidth(min(640, self.width() - 70))
+        self.phone_view.setFixedSize(min(590, self.width() - 94), min(445, round(self.height() * .54)))
+        if self.path is not None and not self.receiving:
+            self._show_file(self.path.name)
+        self._resize_nav()
+
+    def _resize_nav(self):
         self.account.setText(("Выйти" if self.width() < 660 else "Выйти из Apple ID") if self.service.team
                              else ("Apple ID" if self.width() < 660 else "Войти в Apple ID"))
         self.account.setMinimumWidth(84 if self.width() < 660 else 128)
-        self.cert.setText("Сертификаты")
         self.cert.setMinimumWidth(101 if self.width() < 660 else 112)
-        self.phone_view.setFixedWidth(min(590, self.width() - 94))
+
+    def _show_file(self, title):
+        self.selection.setText(self.selection.fontMetrics().elidedText(
+            title, Qt.TextElideMode.ElideMiddle, self.controls.width() - 20,
+        ))
+        self.selection.setToolTip(title)
+        self.selection.setAccessibleName(title)
+        self.selection.setVisible(bool(title))
 
     def _render(self):
         enabled = self.catalog_loaded and not self.busy and not self._closing
+        connected = bool(self.phone)
+        if self.device_chip.property("ready") != connected:
+            self.device_chip.setProperty("ready", connected)
+            for widget in (self.device_chip, self.connection):
+                widget.style().unpolish(widget)
+                widget.style().polish(widget)
+            self.device_icon.setPixmap(image("usb", 16, "#c8eddf" if connected else "#c1d6e8"))
+        self.device_chip.setToolTip(self.device_details)
         self.connection.setText(self.device_caption)
-        self.connection.setToolTip(self.device_details)
+        # Refit immediately on device-state changes, including before the next layout pass.
+        margins = self.device_chip.layout().contentsMargins()
+        icon_and_padding = self.device_icon.width() + self.device_chip.layout().spacing() + margins.left() + margins.right()
+        self.device_chip.setFixedWidth(self.connection.sizeHint().width() + icon_and_padding + 3)
+        self.connection.setAccessibleDescription(self.device_details)
+        self._resize_nav()
         self.account.setEnabled(enabled)
         self.account.setAccessibleName("Выйти из Apple ID" if self.service.team else "Войти в Apple ID")
         self.account.setToolTip(self.service.account or "Использовать Apple ID для подписи")
@@ -171,30 +203,18 @@ class MainWindow(QMainWindow):
         self.cert.setEnabled(enabled)
         self.settings_button.setEnabled(enabled)
         self.history_button.setEnabled(self.catalog_loaded and self.operation != "login" and not self._closing)
-        self._resize_copy()
 
-        if self.receiving and enabled:
-            title, hint = "Отпустите файл", "Signflow проверит IPA перед установкой."
-        elif self.confirmed:
-            title = "Установка подтверждена"
-            hint = "Версия приложения проверена на подключённом iPhone."
-        elif self.path is not None:
-            title = "IPA выбран"
-            hint = self.path.name if self.phone else f"{self.path.name}\nПодключите iPhone по USB для установки."
-        else:
-            title = "Горизонт"
-            hint = "Выберите или перетащите один файл IPA. До 4 ГиБ."
-            if self.monitor_device and not self.phone:
-                hint += "\n" + self.device_details
-        self.title.setText(title)
-        self.hint.setText(hint)
-        self.hint.setToolTip(self.path.name if self.path is not None else hint)
+        self._show_file("Отпустите IPA" if self.receiving and enabled else self.path.name if self.path else "")
         self.status.setStyleSheet("color: " + {"error": "#ffd0bb", "ok": "#a8ecd8", "neutral": "#d5e6f4"}[self.message_kind] + ";")
         self.status.setText(self.message)
+        self.status.setVisible(bool(self.message))
         install = self.path is not None and not self.confirmed
         self.primary.setText("Установить на iPhone" if install else ("Выбрать другой IPA" if self.confirmed else "Выбрать IPA"))
         self.primary.setEnabled(enabled and (not install or bool(self.phone)))
-        self.primary.setToolTip("Подключите iPhone по USB" if install and not self.phone else "")
+        self.primary.setToolTip(
+            self.device_details if install and not self.phone
+            else "Можно также перетащить один IPA в окно." if not install else ""
+        )
         self.replace.setVisible(install)
         self.replace.setEnabled(enabled)
         self.phone_view.display("Обработка" if self.operation in ("install", "prepare") else
@@ -252,14 +272,14 @@ class MainWindow(QMainWindow):
             self.phone = future.result()
             if self.phone:
                 version = self.phone.get("ProductVersion")
-                self.device_caption = f"USB · iPhone подключён{(' · iOS ' + str(version)) if version else ''}"
-                self.device_details = "Оставьте iPhone подключённым во время установки."
+                self.device_caption = "iPhone подключён"
+                self.device_details = f"По USB · iOS {version}" if version else "iPhone подключён по USB."
             else:
-                self.device_caption = "USB · iPhone не подключён"
-                self.device_details = "Подключите iPhone по USB, разблокируйте и нажмите «Доверять» на телефоне."
+                self.device_caption = "iPhone не подключён"
+                self.device_details = CONNECT_HINT
         except Exception as exc:
             self.phone = None
-            self.device_caption = "USB · Нет связи с iPhone"
+            self.device_caption = "Нет связи с iPhone"
             self.device_details = error_message(exc, "Не удалось проверить USB. Проверьте «Устройства Apple» и кабель.")
         self._render()
         self.poll_timer.start(3000)
@@ -492,8 +512,10 @@ class MainWindow(QMainWindow):
             if self.library:
                 self.library.set_rows(rows)
         self._finish(
-            result.warning or (f"{result.meta.name} · Версия {result.meta.version} ({result.meta.build})"
-                               if rows is not None else "Версия подтверждена. Не удалось обновить библиотеку."),
+            result.warning or (
+                f"Установка подтверждена · {result.meta.name} {result.meta.version} ({result.meta.build})"
+                if rows is not None else "Установка подтверждена. Не удалось обновить библиотеку."
+            ),
             "ok",
         )
 

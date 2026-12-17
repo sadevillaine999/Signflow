@@ -7,6 +7,7 @@ import pytest
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtGui import QQuaternion
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QLabel
 
 from app.ui import carousel
 from app.ui.library import Library
@@ -29,7 +30,8 @@ def mouse(button):
 
 def test_native_entry_empty_library_search_grouping_and_back_position(native, qapp, pump):
     window = native()
-    assert window.title.text() == "Горизонт"
+    assert window.connection.text() == "USB не проверяется"
+    assert window.selection.isHidden() and window.status.isHidden()
     assert window.windowTitle() == "Signflow"
     assert not any(mod in sys.modules for mod in ("tkinter", "tkinterdnd2", "PySide6.QtWebEngineWidgets"))
     mouse(window.history_button)
@@ -156,3 +158,54 @@ def test_phone_projections_keep_back_lenses_and_bottom_port(native, qapp):
 def test_seven_distinct_window_icons_are_embedded(native, qapp):
     native()
     assert {size.width() for size in qapp.windowIcon().availableSizes()} == {16, 24, 32, 48, 64, 128, 256}
+
+@pytest.mark.parametrize("dimensions", [(1280, 720), (568, 560)])
+def test_device_chip_is_passive_and_no_hero_copy_remains(native, pump, monkeypatch, dimensions):
+    from app import usb
+    from app.ui.main_window import CONNECT_HINT
+
+    phone = {"Udid": "visual-test-only", "ProductVersion": "19.2"}
+    result = [None]
+
+    def probe():
+        if isinstance(result[0], Exception):
+            raise result[0]
+        return result[0]
+
+    monkeypatch.setattr(usb, "device", probe)
+    window = native(monitor_device=True)
+    window.resize(*dimensions)
+    pump(lambda: window.connection.text() == "iPhone не подключён")
+    assert window.windowTitle() == "Signflow"
+    assert window.connection.isVisible() and window.device_chip.height() == 32
+    assert window.device_chip.focusPolicy() == Qt.FocusPolicy.NoFocus
+    assert not window.device_icon.pixmap().isNull()
+    assert window.device_chip.toolTip() == CONNECT_HINT
+    assert window.device_chip.property("ready") is False
+    assert window.primary.isVisible() and window.primary.isEnabled()
+    assert window.primary.text() == "Выбрать IPA"
+    assert window.selection.isHidden() and window.status.isHidden()
+    visible_copy = " ".join(label.text() for label in window.findChildren(QLabel) if label.isVisible())
+    for leftover in ("Горизонт", "До 4 ГиБ", "Доверять", "Вращайте мышью"):
+        assert leftover not in visible_copy
+    chip = window.device_chip
+    assert window.connection.width() >= window.connection.fontMetrics().horizontalAdvance(window.connection.text())
+    chip_pos = chip.mapTo(window, QPoint(0, 0))
+    action_pos = window.primary.mapTo(window, QPoint(0, 0))
+    assert chip_pos.y() + chip.height() < action_pos.y()
+    assert action_pos.y() + window.primary.height() < window.height()
+    assert abs(chip_pos.x() + chip.width() / 2 - window.width() / 2) <= 2
+
+    result[0] = phone
+    window.poll_timer.start(0)
+    pump(lambda: window.connection.text() == "iPhone подключён")
+    assert window.device_chip.property("ready") is True
+    assert window.device_chip.toolTip() == "По USB · iOS 19.2"
+    assert window.selection.isHidden() and window.status.isHidden()
+
+    result[0] = ValueError("Разблокируйте iPhone, затем подтвердите доверие.")
+    window.poll_timer.start(0)
+    pump(lambda: window.connection.text() == "Нет связи с iPhone")
+    assert window.device_chip.property("ready") is False
+    assert window.device_chip.toolTip() == str(result[0])
+    assert window.status.isHidden()
