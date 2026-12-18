@@ -12,7 +12,7 @@ from PySide6.QtCore import QTimer, qVersion
 from PySide6.QtGui import QFont, QFontDatabase, QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
-from app import apple, usb
+from app.integrations import apple, usb
 from app.ui.main_window import HOME_ACTION_HEIGHT, HOME_PICK_HEIGHT, HOME_PICK_WIDTH, MainWindow
 
 

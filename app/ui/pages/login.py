@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (
     QCheckBox, QFrame, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem, QProgressBar, QVBoxLayout, QWidget,
 )
 
-from .widgets import LIGHT, FlowButton, animated, label
+from app.ui.components.widgets import LIGHT, FlowButton, animated, label
 
 
 STYLE = LIGHT + """

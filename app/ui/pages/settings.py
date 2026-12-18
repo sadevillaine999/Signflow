@@ -11,10 +11,10 @@ from PySide6.QtWidgets import (
 )
 from sqlalchemy.exc import IntegrityError
 
-from .preflight import limited
-from .signing import inventory, remove, sign, store
-from .ui.jobs import error_message
-from .ui.widgets import LIGHT, FlowButton, label
+from app.packages.preflight import limited
+from app.packages.signing import inventory, remove, sign, store
+from app.ui.jobs import error_message
+from app.ui.components.widgets import LIGHT, FlowButton, label
 
 
 PAGE_STYLE = LIGHT + """

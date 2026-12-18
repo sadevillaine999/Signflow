@@ -5,8 +5,8 @@ from zipfile import ZipFile
 
 import pytest
 
-from app import history
-from app.catalog import Catalog
+from app.storage import history
+from app.storage.catalog import Catalog
 
 
 def test_concurrent_archive_reuses_canonical_file(tmp_path, monkeypatch):

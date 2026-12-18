@@ -1466,8 +1466,11 @@ dependencies = [
  "rootcause",
  "rustls",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-rustls",
+ "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]

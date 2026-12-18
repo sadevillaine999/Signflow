@@ -10,8 +10,8 @@ from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtTest import QTest
 from sqlalchemy import text
 
-from app import usb
-from app.signing import inventory
+from app.integrations import usb
+from app.packages.signing import inventory
 
 
 def click(button):
@@ -66,7 +66,7 @@ def test_settings_native_picker_inline_password_escape_invalid_certificate_and_r
     invalid = tmp_path / "not-a-certificate.p12"
     invalid.write_bytes(b"synthetic malformed file")
     choose = Mock(side_effect=[("", ""), (str(invalid), ""), (str(invalid), "")])
-    monkeypatch.setattr("app.desktop.QFileDialog.getOpenFileName", choose)
+    monkeypatch.setattr("app.ui.pages.settings.QFileDialog.getOpenFileName", choose)
     click(window.settings_button)
     page = window.settings
     pump(lambda: not page.busy)
@@ -124,7 +124,7 @@ def test_settings_preserves_selected_build_assets_and_sign_dispatch(native, pump
     add_mock_inventory(catalog.engine, 21, "profile", "org.invalid.mock-profile A")
     add_mock_inventory(catalog.engine, 22, "profile", "org.invalid.mock-profile B")
     sign = Mock(return_value=tmp_path / "verified-output.ipa")
-    monkeypatch.setattr("app.desktop.sign", sign)
+    monkeypatch.setattr("app.ui.pages.settings.sign", sign)
     click(window.settings_button)
     page = window.settings
     pump(lambda: not page.busy)
@@ -214,7 +214,7 @@ def test_settings_native_save_cancel_and_extension_overwrite_confirmation(native
     target.write_bytes(b"earlier user fixture")
     choice = str(target.with_suffix(""))
     chooser = Mock(side_effect=[("", ""), (choice, ""), (choice, "")])
-    monkeypatch.setattr("app.desktop.QFileDialog.getSaveFileName", chooser)
+    monkeypatch.setattr("app.ui.pages.settings.QFileDialog.getSaveFileName", chooser)
     click(window.settings_button)
     page = window.settings
     pump(lambda: not page.busy)

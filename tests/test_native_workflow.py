@@ -14,8 +14,10 @@ from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtTest import QTest
 from sqlalchemy import URL, create_engine, text
 
-from app import history, quick, usb, vault
-from app.catalog import Catalog
+from app.storage import history, vault
+from app import installer as installer_module
+from app.integrations import usb
+from app.storage.catalog import Catalog
 
 
 PHONE = {"Udid": "fake-native-usb-test", "ProductType": "iPhone15,2", "ProductVersion": "19.2", "ConnectionType": "USB"}
@@ -161,7 +163,7 @@ def test_existing_003_catalog_and_history_migrate_without_guessing_filename(tmp_
         digest = history.file_digest(stream, "sha256").hexdigest()
     engine = create_engine(URL.create("sqlite", database=str(folder / "catalog.db")))
     config = Config()
-    config.set_main_option("script_location", str(Path(quick.__file__).with_name("migrations")))
+    config.set_main_option("script_location", str(Path(history.__file__).with_name("migrations")))
     with engine.begin() as conn:
         config.attributes["connection"] = conn
         command.upgrade(config, "003")
@@ -218,8 +220,8 @@ def test_apple_steps_and_dpapi_remember_then_logout(tmp_path, monkeypatch):
         def close(self):
             self.closed = True
 
-    monkeypatch.setattr(quick, "Session", FakeSession)
-    installer = quick.Installer(tmp_path)
+    monkeypatch.setattr(installer_module, "Session", FakeSession)
+    installer = installer_module.Installer(tmp_path)
     installer.open()
     credentials = {"email": "example@example.invalid", "password": "transient_test"}
     code = {"code": "123456"}
@@ -246,13 +248,13 @@ def test_existing_session_and_same_device_reinstall(native, pump, tmp_path, monk
         return {"event": "ready", "team": "test-team", "resume": data["resume"]}
 
     session.exchange.side_effect = exchange
-    session.install.side_effect = lambda path, _: (quick.read_ipa(path), "2029-01-02T00:00:00+00:00")
-    monkeypatch.setattr(quick, "Session", lambda: session)
+    session.install.side_effect = lambda path, _: (installer_module.read_ipa(path), "2029-01-02T00:00:00+00:00")
+    monkeypatch.setattr(installer_module, "Session", lambda: session)
     monkeypatch.setattr(usb, "device", lambda: PHONE)
     folder = tmp_path / "existing-test-profile"
     folder.mkdir()
     vault.save(folder / "session.bin", "test@example.invalid", {"token": "qa", "adsid": "qa", "duration": 2, "expiry": 9}, "test-team")
-    installer = quick.Installer(folder)
+    installer = installer_module.Installer(folder)
     window = native(installer=installer, monitor_device=True, restore_saved=True)
     pump(lambda: bool(window.phone and window.service.team))
     assert window.account.accessibleName() == "Выйти из Apple ID"
@@ -278,11 +280,11 @@ def test_existing_session_and_same_device_reinstall(native, pump, tmp_path, monk
 
 
 def test_native_advanced_catalog_and_embedded_certificate_request(native, qapp, pump, tmp_path, monkeypatch):
-    from app.desktop import Window
+    from app.ui.pages.settings import Window
 
     window = native()
     source = ipa(tmp_path / "Локальный каталог.ipa")
-    monkeypatch.setattr("app.desktop.QFileDialog.getOpenFileName", lambda *args: (str(source), ""))
+    monkeypatch.setattr("app.ui.pages.settings.QFileDialog.getOpenFileName", lambda *args: (str(source), ""))
     mouse(window.settings_button)
     settings = window.settings
     assert isinstance(settings, Window) and window.pages.currentWidget() is settings

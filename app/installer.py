@@ -9,14 +9,16 @@ from zipfile import ZipFile
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 
-from . import history, usb, vault
-from .apple import Session
-from .catalog import Catalog
-from .ipa import Metadata, read_ipa
-from .limits import check_ipa_size, check_usb_entries
-from .preflight import check
-from .signing import sign
-from .verify import cms_data
+from app.storage import history, vault
+from app.progress import report
+from app.integrations import usb
+from app.integrations.apple import Session
+from app.storage.catalog import Catalog
+from app.packages.ipa import Metadata, read_ipa
+from app.packages.limits import check_ipa_size, check_usb_entries
+from app.packages.preflight import check
+from app.packages.signing import sign
+from app.packages.verify import cms_data
 
 
 def prepare(catalog, source, udid, expected=None):
@@ -293,6 +295,8 @@ class Installer:
             if plan.local_pair and not password:
                 raise ValueError("Для подписи нужен пароль сертификата.")
             try:
+                if plan.local_pair:
+                    report("sign")
                 output = (
                     sign(self.catalog.engine, self.folder, *plan.local_pair[:3], password.encode())
                     if plan.local_pair else plan.path
@@ -300,6 +304,7 @@ class Installer:
                 with ZipFile(output) as ipa:
                     check_usb_entries(ipa)
                 # Both bridges require the same device, bundle ID, version and build.
+                report("local")
                 usb.install(plan.udid, output, meta, **target)
                 expires = history.expiration(output)
             except Exception:

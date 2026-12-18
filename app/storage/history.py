@@ -6,8 +6,8 @@ from zipfile import ZipFile
 from asn1crypto.cms import ContentInfo
 from sqlalchemy import text
 
-from .ipa import read_ipa
-from .limits import check_ipa_size
+from app.packages.ipa import read_ipa
+from app.packages.limits import check_ipa_size
 
 
 def expiration(source):

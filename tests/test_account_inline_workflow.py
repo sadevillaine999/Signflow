@@ -6,7 +6,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel
 
-from app import quick, vault
+from app import installer as installer_module
+from app.storage import vault
 
 
 def click(widget):
@@ -42,7 +43,7 @@ def test_inline_apple_credentials_code_and_team_keep_real_installer_contract(nat
 
     session.exchange.side_effect = exchange
     store = Mock()
-    monkeypatch.setattr(quick, "Session", lambda: session)
+    monkeypatch.setattr(installer_module, "Session", lambda: session)
     monkeypatch.setattr(vault, "save", store)
     window = native()
     click(window.history_button)
@@ -101,7 +102,7 @@ def test_inline_apple_credentials_code_and_team_keep_real_installer_contract(nat
 def test_inline_failure_preserves_disclosure_and_does_not_save_or_reveal_secret(native, qapp, pump, monkeypatch):
     session = Mock(team=None)
     session.exchange.side_effect = ValueError("Apple не подтвердила вход.")
-    monkeypatch.setattr(quick, "Session", lambda: session)
+    monkeypatch.setattr(installer_module, "Session", lambda: session)
     store = Mock()
     monkeypatch.setattr(vault, "save", store)
     window = native()
@@ -125,7 +126,7 @@ def test_inline_failure_preserves_disclosure_and_does_not_save_or_reveal_secret(
 
 @pytest.mark.parametrize("motion", [True, False])
 def test_busy_sign_in_cannot_submit_twice_close_or_escape_then_code_can_cancel(native, qapp, pump, monkeypatch, motion):
-    monkeypatch.setattr("app.ui.login_page.animated", lambda: motion)
+    monkeypatch.setattr("app.ui.pages.login.animated", lambda: motion)
     started, release = Event(), Event()
     session = Mock(team=None)
 
@@ -135,7 +136,7 @@ def test_busy_sign_in_cannot_submit_twice_close_or_escape_then_code_can_cancel(n
         return {"event": "code"}
 
     session.exchange.side_effect = delayed
-    monkeypatch.setattr(quick, "Session", lambda: session)
+    monkeypatch.setattr(installer_module, "Session", lambda: session)
     window = native()
     click(window.account)
     page = window.login_page

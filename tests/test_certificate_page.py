@@ -10,7 +10,7 @@ from PySide6.QtCore import QItemSelectionModel, QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel, QStackedWidget, QWidget
 
-from app.certificates import CertificatePage, date
+from app.ui.pages.certificates import CertificatePage, date
 
 
 NOW = datetime.now(timezone.utc).replace(second=0, microsecond=0)

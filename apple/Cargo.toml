@@ -4,6 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+zip = { version = "9.9", default-features = false, features = ["deflate"] }
+tempfile = "3"
 isideload = { path = "vendor/isideload", version = "=0.6.4" }
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
@@ -15,3 +17,7 @@ rustls = {version="0.23",default-features=false,features=["ring","std","tls12"]}
 
 [dev-dependencies]
 rcgen = "=0.14.12"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock"] }
+

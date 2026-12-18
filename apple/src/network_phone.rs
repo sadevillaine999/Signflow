@@ -1,3 +1,5 @@
+#[path = "transfer_ipa.rs"]
+mod transfer_ipa;
 use idevice::{
     Idevice, IdeviceService,
     afc::{AfcClient, opcode::AfcFopenMode},
@@ -17,7 +19,7 @@ use rustls::{
 };
 use serde_json::{Value, json};
 use std::{
-    path::{Path, PathBuf},
+    path::Path,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -220,9 +222,36 @@ fn proxy_error(reply: &Dictionary) -> bool {
         })
 }
 
+#[derive(Debug)]
+struct Rejected(&'static str);
+
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+fn rejection(error: &Report) -> Option<&'static str> {
+    error
+        .iter_reports()
+        .find_map(|node| node.downcast_current_context::<Rejected>().map(|r| r.0))
+}
+
 fn install_complete(reply: &Dictionary) -> Result<bool, Report> {
     if proxy_error(reply) {
-        bail!("device install rejected");
+        let reason = match reply.get("Error").and_then(Plist::as_string) {
+            Some("ApplicationVerificationFailed" | "PackageInspectionFailed") => {
+                "verification_failed"
+            }
+            Some(
+                "MismatchedApplicationIdentifierEntitlement"
+                | "UpgradeApplicationIdentifierMismatch",
+            ) => "identity_mismatch",
+            Some("DeviceOSVersionTooLow") => "ios_version",
+            Some("DeviceStorageFull" | "NoSpaceLeftOnDevice") => "storage_full",
+            _ => "rejected",
+        };
+        bail!(Rejected(reason));
     }
     Ok(reply.get("Status").and_then(Plist::as_string) == Some("Complete"))
 }
@@ -237,8 +266,12 @@ impl std::fmt::Display for InstallPossiblyDispatched {
 }
 
 pub fn install_state(error: &Report) -> &'static str {
+    if rejection(error).is_some() {
+        return "rejected";
+    }
     if error.iter_reports().any(|node| {
-        node.downcast_current_context::<InstallPossiblyDispatched>().is_some()
+        node.downcast_current_context::<InstallPossiblyDispatched>()
+            .is_some()
     }) {
         "possibly_dispatched"
     } else {
@@ -254,25 +287,32 @@ async fn install_package(
     proxy: &mut InstallationProxyClient,
     remote: &str,
     bundle: bool,
+    upgrade: bool,
 ) -> Result<(), Report> {
     let mut options = Dictionary::new();
     if bundle {
         options.insert("PackageType".into(), "Developer".into());
     }
     let mut request = Dictionary::new();
-    request.insert("Command".into(), "Install".into());
+    request.insert(
+        "Command".into(),
+        if upgrade { "Upgrade" } else { "Install" }.into(),
+    );
     request.insert("PackagePath".into(), remote.into());
     request.insert("ClientOptions".into(), Plist::Dictionary(options));
     // A write failure can follow a partial or even complete Install frame.
-    after_install_dispatch(async {
-        send_frame(&mut proxy.idevice, &request, IO_DEADLINE).await?;
-        let status_deadline = Duration::from_secs(120);
-        loop {
-            if install_complete(&read_frame(&mut proxy.idevice, status_deadline).await?)? {
-                return Ok(());
+    after_install_dispatch(
+        async {
+            send_frame(&mut proxy.idevice, &request, IO_DEADLINE).await?;
+            let status_deadline = Duration::from_secs(120);
+            loop {
+                if install_complete(&read_frame(&mut proxy.idevice, status_deadline).await?)? {
+                    return Ok(());
+                }
             }
         }
-    }.await)
+        .await,
+    )
 }
 
 async fn begin_pinned_session(
@@ -304,16 +344,44 @@ async fn begin_pinned_session(
     Ok(session)
 }
 
+#[cfg(windows)]
+#[path = "bonjour.rs"]
+mod bonjour;
+
+enum Link {
+    Mux {
+        chosen: UsbmuxdDevice,
+        provider: UsbmuxdProvider,
+    },
+    #[cfg(windows)]
+    Direct(bonjour::Target),
+}
+
 pub struct Endpoint {
     addr: UsbmuxdAddr,
     route: Route,
-    chosen: UsbmuxdDevice,
-    provider: UsbmuxdProvider,
+    link: Link,
     pair: Option<PairingFile>,
 }
 
 impl Endpoint {
     pub async fn open(udid: &str, route: Route, expected_id: Option<u32>) -> Result<Self, Report> {
+        #[cfg(windows)]
+        if route == Route::Network
+            && expected_id.is_none()
+            && devices(&UsbmuxdAddr::default()).await?.is_empty()
+        {
+            let target = bonjour::discover().await.context("device disconnected")?;
+            if target.id != udid {
+                bail!("selected device identity changed");
+            }
+            return Ok(Self {
+                addr: UsbmuxdAddr::default(),
+                route,
+                link: Link::Direct(target),
+                pair: None,
+            });
+        }
         Self::open_at(UsbmuxdAddr::default(), udid, route, expected_id).await // local only; ignore overrides
     }
 
@@ -343,31 +411,67 @@ impl Endpoint {
         Ok(Self {
             addr,
             route,
-            chosen,
-            provider,
+            link: Link::Mux { chosen, provider },
             pair,
         })
     }
 
+    fn id(&self) -> &str {
+        match &self.link {
+            Link::Mux { chosen, .. } => &chosen.udid,
+            #[cfg(windows)]
+            Link::Direct(t) => &t.id,
+        }
+    }
+
+    fn trust(&self) -> Option<&PairingFile> {
+        match &self.link {
+            Link::Mux { .. } => self.pair.as_ref(),
+            #[cfg(windows)]
+            Link::Direct(t) => Some(&t.pair),
+        }
+    }
+
+    fn with_route(&self, mut value: Value) -> Value {
+        if let Link::Mux { chosen, .. } = &self.link {
+            value["MuxDeviceID"] = json!(chosen.device_id);
+        }
+        value
+    }
+
     async fn assert_route(&self) -> Result<(), Report> {
         let list = devices(&self.addr).await?;
-        let current = select(&list, &self.chosen.udid, self.route)?;
-        if current.device_id != self.chosen.device_id
-            || current.connection_type != self.chosen.connection_type
-        {
-            bail!("selected device route changed");
+        match &self.link {
+            Link::Mux { chosen, .. } => {
+                let current = select(&list, &chosen.udid, self.route)?;
+                if current.device_id != chosen.device_id
+                    || current.connection_type != chosen.connection_type
+                {
+                    bail!("selected device route changed");
+                }
+            }
+            #[cfg(windows)]
+            Link::Direct(_) => {
+                if !list.is_empty() {
+                    bail!("selected device route changed");
+                }
+            }
         }
         Ok(())
     }
 
-    async fn lockdown(&self) -> Result<(LockdownClient, bool), Report> {
+    async fn connect(&self, port: u16) -> Result<Idevice, Report> {
         self.assert_route().await?;
-        let raw = timeout(
-            IO_DEADLINE,
-            self.provider.connect(LockdownClient::LOCKDOWND_PORT),
-        )
-        .await??;
-        let (mut client, legacy) = if let Some(pair) = &self.pair {
+        match &self.link {
+            Link::Mux { provider, .. } => Ok(timeout(IO_DEADLINE, provider.connect(port)).await??),
+            #[cfg(windows)]
+            Link::Direct(t) => timeout(IO_DEADLINE, t.connect(port)).await?,
+        }
+    }
+
+    async fn lockdown(&self) -> Result<(LockdownClient, bool), Report> {
+        let raw = self.connect(LockdownClient::LOCKDOWND_PORT).await?;
+        let (mut client, legacy) = if let Some(pair) = self.trust() {
             (
                 begin_pinned_session(raw, pair)
                     .await
@@ -386,22 +490,21 @@ impl Endpoint {
             (client, legacy)
         };
         let observed = lock_value(&mut client, "UniqueDeviceID").await?;
-        if observed != self.chosen.udid {
+        if observed != self.id() {
             bail!("selected device identity changed");
         }
         Ok((client, legacy))
     }
 
     async fn usb_pair(&self) -> Result<PairingFile, Report> {
-        let pair = timeout(IO_DEADLINE, self.provider.get_pairing_file())
+        let Link::Mux { provider, .. } = &self.link else {
+            bail!("USB trust required")
+        };
+        let pair = timeout(IO_DEADLINE, provider.get_pairing_file())
             .await
             .context("USB trust required")?
             .context("USB trust required")?;
-        if pair
-            .udid
-            .as_deref()
-            .is_some_and(|id| id != self.chosen.udid)
-        {
+        if pair.udid.as_deref().is_some_and(|id| id != self.id()) {
             bail!("USB trust required");
         }
         Ok(pair)
@@ -420,11 +523,10 @@ impl Endpoint {
         let device_name = lock_value(&mut session, "DeviceName")
             .await
             .unwrap_or_else(|_| "iPhone".into());
-        Ok(json!({
-            "Udid": self.chosen.udid, "ProductType": product, "ProductVersion": version,
+        Ok(self.with_route(json!({
+            "Udid": self.id(), "ProductType": product, "ProductVersion": version,
             "ProductName": device_name, "ConnectionType": self.route.label(),
-            "MuxDeviceID": self.chosen.device_id,
-        }))
+        })))
     }
 
     async fn service(&self, name: &str) -> Result<Idevice, Report> {
@@ -438,12 +540,11 @@ impl Endpoint {
         }
         // DeviceID is immutable for this transfer. Every new service connects through
         // the very same provider, not a fresh UDID-only selection (even on USB).
-        self.assert_route().await?;
-        let mut raw = timeout(IO_DEADLINE, self.provider.connect(port)).await??;
+        let mut raw = self.connect(port).await?;
         if !ssl {
             return Ok(raw); // Apple permits some services without SSL on the physical cable.
         }
-        if let Some(pair) = &self.pair {
+        if let Some(pair) = self.trust() {
             return Ok(pinned_tls(raw, pair)
                 .await
                 .context("Wi-Fi trust required")?);
@@ -467,39 +568,56 @@ impl Endpoint {
     }
 
     pub fn confirmed(&self) -> Value {
-        json!({"event":"installed","Udid":self.chosen.udid,
-               "ConnectionType":self.route.label(),"MuxDeviceID":self.chosen.device_id,"confirmed":true})
+        self.with_route(json!({"event":"installed","Udid":self.id(),
+               "ConnectionType":self.route.label(),"confirmed":true}))
     }
 
-    pub async fn confirm(&self, identity: &Identity<'_>) -> Result<(), Report> {
+    async fn lookup(&self, identity: &Identity<'_>) -> Result<Option<Plist>, Report> {
         let mut client = self
             .inventory()
             .await
             .context("device inventory unconfirmed")?;
-        let verification = async {
-            let mut options = Dictionary::new();
-            options.insert("ApplicationType".into(), "User".into());
-            options.insert(
-                "BundleIDs".into(),
-                Plist::Array(vec![identity.bundle_id.into()]),
-            );
-            let mut request = Dictionary::new();
-            request.insert("Command".into(), "Lookup".into());
-            request.insert("ClientOptions".into(), Plist::Dictionary(options));
-            send_frame(&mut client.idevice, &request, IO_DEADLINE).await?;
-            let reply = read_frame(&mut client.idevice, IO_DEADLINE).await?;
-            let matched = reply
-                .get("LookupResult")
-                .and_then(Plist::as_dictionary)
-                .and_then(|apps| apps.get(identity.bundle_id))
-                .is_some_and(|app| identity.matches(app));
-            if proxy_error(&reply) || !matched {
+        let mut options = Dictionary::new();
+        options.insert("ApplicationType".into(), "User".into());
+        options.insert(
+            "BundleIDs".into(),
+            Plist::Array(vec![identity.bundle_id.into()]),
+        );
+        let mut request = Dictionary::new();
+        request.insert("Command".into(), "Lookup".into());
+        request.insert("ClientOptions".into(), Plist::Dictionary(options));
+        send_frame(&mut client.idevice, &request, IO_DEADLINE).await?;
+        let reply = read_frame(&mut client.idevice, IO_DEADLINE).await?;
+
+        if proxy_error(&reply) {
+            bail!("device inventory unconfirmed");
+        }
+        let apps = reply
+            .get("LookupResult")
+            .and_then(Plist::as_dictionary)
+            .context("device inventory unconfirmed")?;
+        let entry = apps.get(identity.bundle_id);
+        if let Some(value) = entry {
+            if value
+                .as_dictionary()
+                .and_then(|d| d.get("CFBundleIdentifier"))
+                .and_then(Plist::as_string)
+                != Some(identity.bundle_id)
+            {
                 bail!("device inventory unconfirmed");
             }
-            Ok::<_, Report>(())
         }
-        .await;
-        verification.context("device inventory unconfirmed")?;
+        Ok(entry.cloned())
+    }
+
+    pub async fn confirm(&self, identity: &Identity<'_>) -> Result<(), Report> {
+        let entry = self
+            .lookup(identity)
+            .await
+            .context("device inventory unconfirmed")?;
+        if !entry.as_ref().is_some_and(|app| identity.matches(app)) {
+            bail!("device inventory unconfirmed");
+        }
         self.assert_route()
             .await
             .context("device inventory unconfirmed")?;
@@ -512,87 +630,124 @@ impl Endpoint {
         identity: &Identity<'_>,
         bundle: bool,
     ) -> Result<(), Report> {
+        let archive = if bundle {
+            crate::emit(json!({"event":"progress","stage":"pack"}));
+            let source = path.to_owned();
+            Some(tokio::task::spawn_blocking(move || transfer_ipa::pack(&source)).await??)
+        } else {
+            None
+        };
+        let path = archive.as_ref().map_or(path, |temp| temp.path());
         let phone = self.phone().await?;
-        if phone.is_null() || (bundle && !path.is_dir()) || (!bundle && !path.is_file()) {
+        if phone.is_null() || !path.is_file() {
             bail!("device install request invalid");
         }
-        // Confirm both services are available on the supported route before writing any IPA bytes.
-        let mut afc = self.afc().await?;
-        let mut proxy = self.inventory().await?;
-        let stem = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let extension = if bundle { "app" } else { "ipa" };
-        let remote = format!(
-            "PublicStaging/Signflow-{}-{stem}.{extension}",
-            std::process::id()
-        );
         if bundle {
-            afc.mk_dir(&remote).await?;
+            crate::emit(json!({"event":"progress","stage":"services"}));
         }
+        let upgrade = self
+            .lookup(identity)
+            .await
+            .context("device inventory unconfirmed")?
+            .is_some();
+        let mut afc = self.afc().await?;
+
+        let stem = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+        let remote = format!("PublicStaging/Signflow-{}-{stem}.ipa", std::process::id());
         let result = async {
+            let mut transfer = Transfer {
+                total: fs::metadata(path).await?.len(),
+                ..Default::default()
+            };
             if bundle {
-                upload_bundle(&mut afc, path, &remote).await?;
-            } else {
-                upload_file(&mut afc, path, &remote).await?;
+                transfer.report(0);
             }
+            upload_file(&mut afc, path, &remote, bundle.then_some(&mut transfer)).await?;
             self.assert_route().await?;
-            install_package(&mut proxy, &remote, bundle)
+            let mut proxy = self.inventory().await?;
+            if bundle {
+                crate::emit(json!({"event":"progress","stage":"install"}));
+            }
+            install_package(&mut proxy, &remote, false, upgrade)
                 .await
                 .context("device install rejected")?;
+            if bundle {
+                crate::emit(json!({"event":"progress","stage":"verify"}));
+            }
+            drop(proxy);
             after_install_dispatch(self.confirm(identity).await)
         }
         .await;
         // Best effort on the already-open channel, no reconnect, and only our unique staging path.
-        let _ = timeout(Duration::from_secs(2), async {
-            if bundle {
-                afc.remove_all(&remote).await
-            } else {
-                afc.remove(&remote).await
-            }
-        })
-        .await;
+        let _ = timeout(Duration::from_secs(2), afc.remove(&remote)).await;
         result
     }
 }
 
-async fn upload_file(afc: &mut AfcClient, path: &Path, remote: &str) -> Result<(), Report> {
+async fn afc_io<T>(
+    operation: impl Future<Output = Result<T, idevice::IdeviceError>>,
+) -> Result<T, Report> {
+    Ok(timeout(Duration::from_secs(60), operation)
+        .await
+        .context("transfer stalled")??)
+}
+
+#[derive(Default)]
+struct Transfer {
+    total: u64,
+    sent: u64,
+    last: Option<u64>,
+}
+
+impl Transfer {
+    fn advance(&mut self, bytes: u64) -> Option<u64> {
+        self.sent += bytes;
+        let percent = (self.sent * 100).checked_div(self.total)?.min(100);
+        if self.last == Some(percent) {
+            return None;
+        }
+        self.last = Some(percent);
+        Some(percent)
+    }
+    fn report(&mut self, bytes: u64) {
+        if let Some(percent) = self.advance(bytes) {
+            crate::emit(json!({"event":"progress","stage":"upload","percent":percent}));
+        }
+    }
+}
+
+#[test]
+fn transfer_counts_acknowledged_bytes_across_files() {
+    let mut t = Transfer {
+        total: 4096,
+        ..Default::default()
+    };
+    assert_eq!(t.advance(0), Some(0));
+    assert_eq!(t.advance(1), None);
+    assert_eq!(t.advance(2047), Some(50));
+    assert_eq!(t.advance(2048), Some(100));
+}
+
+async fn upload_file(
+    afc: &mut AfcClient,
+    path: &Path,
+    remote: &str,
+    mut progress: Option<&mut Transfer>,
+) -> Result<(), Report> {
     let mut source = fs::File::open(path).await?;
-    let mut target = afc.open(remote, AfcFopenMode::WrOnly).await?;
+    let mut target = afc_io(afc.open(remote, AfcFopenMode::WrOnly)).await?;
     let mut buffer = vec![0; 1024 * 1024];
     loop {
         let size = source.read(&mut buffer).await?;
         if size == 0 {
             break;
         }
-        target.write_entire(&buffer[..size]).await?;
-    }
-    target.close().await?;
-    Ok(())
-}
-
-async fn upload_bundle(afc: &mut AfcClient, path: &Path, remote: &str) -> Result<(), Report> {
-    let mut dirs = vec![(PathBuf::from(path), remote.to_owned())];
-    while let Some((local, afc_dir)) = dirs.pop() {
-        let mut entries = fs::read_dir(local).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            let kind = entry.file_type().await?;
-            let name = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| report!("invalid bundle filename"))?;
-            if name.contains(['/', '\\', '\0']) {
-                bail!("invalid bundle filename");
-            }
-            let target = format!("{afc_dir}/{name}");
-            if kind.is_dir() {
-                afc.mk_dir(&target).await?;
-                dirs.push((entry.path(), target));
-            } else if kind.is_file() {
-                upload_file(afc, &entry.path(), &target).await?;
-            } else {
-                bail!("unsupported bundle entry");
-            }
+        afc_io(target.write_entire(&buffer[..size])).await?;
+        if let Some(t) = progress.as_mut() {
+            t.report(size as u64);
         }
     }
+    afc_io(target.close()).await?;
     Ok(())
 }
 
@@ -650,9 +805,13 @@ pub fn requested_id(request: &Value) -> Result<Option<u32>, Report> {
 
 pub fn reason(error: &Report) -> &'static str {
     // Do not emit underlying errors, filenames, pair records, addresses or certificates.
+    if let Some(reason) = rejection(error) {
+        return reason;
+    }
     let flat = format!("{error:#}").to_lowercase();
     for (context, code) in [
         ("apple bridge unavailable", "bridge"),
+        ("transfer stalled", "stalled"),
         ("wi-fi trust required", "untrusted"),
         ("usb trust required", "usb_untrusted"),
         ("wi-fi service not encrypted", "not_encrypted"),
@@ -671,8 +830,16 @@ pub fn reason(error: &Report) -> &'static str {
 pub async fn bridge(request: Value) -> Result<Value, Report> {
     match request["action"].as_str() {
         Some("list") => {
-            let known = devices(&UsbmuxdAddr::default())
-                .await?
+            let devices = devices(&UsbmuxdAddr::default()).await?;
+            #[cfg(windows)]
+            if devices.is_empty() && request["usb_only"].as_bool() != Some(true) {
+                if let Some(target) = bonjour::discover().await {
+                    return Ok(
+                        json!({"event":"device_list","devices":[{"Udid":target.id,"ConnectionType":"Network"}]}),
+                    );
+                }
+            }
+            let known = devices
                 .into_iter()
                 .filter_map(|d| Route::of(&d).map(|r| (d.udid, r, d.device_id)))
                 .filter(|(id, route, device_id)| valid_udid(id) && *device_id > 0 &&
@@ -991,12 +1158,20 @@ mod tests {
             let mut peer = Idevice::new(Box::new(peer), LABEL);
             let request = read_frame(&mut peer, Duration::from_secs(2)).await.unwrap();
             assert_eq!(request["Command"].as_string(), Some("Install"));
-            assert_eq!(request["PackagePath"].as_string(), Some("PublicStaging/synthetic.ipa"));
+            assert_eq!(
+                request["PackagePath"].as_string(),
+                Some("PublicStaging/synthetic.ipa")
+            );
             // The one Install was accepted by our synthetic peer. No status is delivered.
         };
         let (result, _) = timeout(Duration::from_secs(3), async {
-            tokio::join!(install_package(&mut proxy, "PublicStaging/synthetic.ipa", false), simulation)
-        }).await.unwrap();
+            tokio::join!(
+                install_package(&mut proxy, "PublicStaging/synthetic.ipa", false, false),
+                simulation
+            )
+        })
+        .await
+        .unwrap();
         assert_eq!(install_state(&result.unwrap_err()), "possibly_dispatched");
 
         // A route loss after Complete during inventory confirmation has the same ambiguity.
@@ -1004,6 +1179,27 @@ mod tests {
         let error = result.unwrap_err();
         assert_eq!(reason(&error), "unconfirmed");
         assert_eq!(install_state(&error), "possibly_dispatched");
+    }
+
+    #[tokio::test]
+    async fn upgrade_preserves_explicit_rejection() {
+        let (client, peer) = tokio::io::duplex(4096);
+        let mut proxy = InstallationProxyClient::new(Idevice::new(Box::new(client), LABEL));
+        let simulation = async move {
+            let mut peer = Idevice::new(Box::new(peer), LABEL);
+            let request = read_frame(&mut peer, IO_DEADLINE).await.unwrap();
+            assert_eq!(request["Command"].as_string(), Some("Upgrade"));
+            let mut reply = Dictionary::new();
+            reply.insert("Error".into(), "ApplicationVerificationFailed".into());
+            send_frame(&mut peer, &reply, IO_DEADLINE).await.unwrap();
+        };
+        let (result, _) = tokio::join!(
+            install_package(&mut proxy, "PublicStaging/test.app", true, true),
+            simulation
+        );
+        let e = result.unwrap_err();
+        assert_eq!(install_state(&e), "rejected");
+        assert_eq!(reason(&e), "verification_failed");
     }
 
     #[test]

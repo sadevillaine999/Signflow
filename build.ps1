@@ -19,7 +19,7 @@ $bundle = @(
     '--add-binary', 'apple/target/debug/ipa-account.exe;.',
     '--add-binary', '.venv/Scripts/ios.exe;.',
     '--add-binary', '.venv/Scripts/zsign.exe;.',
-    '--add-data', 'app/migrations;app/migrations',
+    '--add-data', 'app/storage/migrations;app/storage/migrations',
     '--hidden-import', 'sqlalchemy.dialects.sqlite',
     '--hidden-import', 'alembic.ddl.sqlite',
     '--exclude-module', 'tkinter',

@@ -10,7 +10,7 @@ from asn1crypto.cms import ContentInfo
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes
 
-from .ipa import read_ipa
+from app.packages.ipa import read_ipa
 
 
 def limited(path: Path):

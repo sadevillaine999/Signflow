@@ -9,7 +9,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QAbstractButton, QWidget
 
-from .widgets import animated, image
+from app.ui.components.widgets import animated, image
 
 
 def gradient(a, b, points):

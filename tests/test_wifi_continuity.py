@@ -153,3 +153,35 @@ def test_inflight_wifi_check_keeps_badge_but_disables_install(native, pump, tmp_
     pump(lambda: not window._probing)
     assert window.connection.accessibleName() == WIFI_CHECKING
     assert window.phone is None and not window.primary.isEnabled()
+
+
+def test_long_wifi_install_displays_route_without_extending_device_trust(native, pump, tmp_path):
+    from threading import Event
+
+    window, controller, clock = connected(native, pump, tmp_path)
+    release = Event()
+    started = Event()
+
+    def install(plan, password):
+        started.set()
+        release.wait(10)
+        raise ValueError("Установка прервана")
+
+    controller.execute.side_effect = install
+    before = controller.probe.call_count
+    click(window.primary)
+    try:
+        pump(started.is_set)
+        clock.now += WINDOW_SECONDS + 1
+        window._expire_wifi()
+        assert window.phone is None and not window.primary.isEnabled()
+        assert window.connection.text() == "Установка по Wi‑Fi"
+        assert window.connection.accessibleName() == window.connection.text()
+        assert not window.device_chip.property("ready")
+        controller.probe.return_value = None
+    finally:
+        release.set()
+    pump(lambda: not window.busy and controller.probe.call_count > before and not window._probing)
+    assert window.connection.text() != "Установка по Wi‑Fi"
+    assert not window.confirmed and not window.primary.isEnabled()
+    controller.execute.assert_called_once()

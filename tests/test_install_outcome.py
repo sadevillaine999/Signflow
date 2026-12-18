@@ -9,7 +9,8 @@ from zipfile import ZipFile
 
 import pytest
 
-from app import apple, quick, usb
+from app.integrations import apple, usb
+from app import installer as installer_module
 from test_wifi_transport import (
     META, PHONE, describe, discover, expected_install, mux, receipt, route,
     subprocess_script,
@@ -36,7 +37,7 @@ def test_install_phase_preserves_route_and_never_retries_or_guesses_history(
         }))
         archive.writestr("Payload/Example.app/_CodeSignature/CodeResources", b"fixture")
         archive.writestr("Payload/Example.app/Example", b"fixture")
-    service = quick.Installer(tmp_path / "catalog")
+    service = installer_module.Installer(tmp_path / "catalog")
     service.set_wifi_enabled(transport == "Network")
     service.open()
     discover(cases, route(PHONE, transport), usb_only=transport == "USB")

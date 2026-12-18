@@ -4,7 +4,7 @@ from PySide6.QtCore import QEvent, QEasingCurve, QPointF, QPropertyAnimation, QR
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QGridLayout, QHBoxLayout, QScrollBar, QWidget
 
-from .widgets import FlowButton, animated
+from app.ui.components.widgets import FlowButton, animated
 
 CARD_WIDTH = 140
 CARD_HEIGHT = 38

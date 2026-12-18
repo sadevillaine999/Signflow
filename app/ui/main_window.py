@@ -11,16 +11,19 @@ from PySide6.QtWidgets import (
     QMainWindow, QPushButton, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from .. import certificates, usb
-from ..desktop import Window
-from ..quick import Installer
-from .device_status import WifiContinuity
-from .jobs import Jobs, error_message
-from .library import Library
-from .login_page import PENDING, LoginPage
-from .logout import LogoutPage
-from .phone import Horizon, PhoneView
-from .widgets import FlowButton, animated, image, label
+from app.ui.pages import certificates
+from app.integrations import usb
+from app.ui.pages.settings import Window
+from app.installer import Installer
+from app.ui.device_status import WifiContinuity
+from app.progress import observer, STAGES
+from app.ui.install_progress import InstallProgress
+from app.ui.jobs import Jobs, error_message
+from app.ui.pages.library import Library
+from app.ui.pages.login import PENDING, LoginPage
+from app.ui.pages.logout import LogoutPage
+from app.ui.components.phone import Horizon, PhoneView
+from app.ui.components.widgets import FlowButton, animated, image, label
 
 
 MAIN_STYLE = """
@@ -281,6 +284,7 @@ class WifiSwitch(QPushButton):
 
 class MainWindow(QMainWindow):
     ready = Signal()
+    install_update = Signal(object, str, object)
 
     def __init__(self, folder: Path, *, installer=None, monitor_device=True, restore_saved=True,
                  device_clock=monotonic):
@@ -308,6 +312,7 @@ class MainWindow(QMainWindow):
         self.poll_timer.timeout.connect(self._probe)
         self._probing = self._closing = self._exit_ready = False
         self.catalog_loaded = False
+        self._wifi_install = False
         self.operation = "catalog"
         self.path = self.metadata = self.phone = None
         self.rows = ()
@@ -435,6 +440,10 @@ class MainWindow(QMainWindow):
         self.status = label("", "feedback", self.controls, wrap=True)
         self.status.setAlignment(Qt.AlignmentFlag.AlignCenter)
         copy_layout.addWidget(self.status)
+        self.progress = InstallProgress(self.controls, HOME_PICK_WIDTH)
+        copy_layout.addWidget(self.progress, alignment=Qt.AlignmentFlag.AlignHCenter)
+        self._install_ticket = None
+        self.install_update.connect(self._show_progress, Qt.ConnectionType.QueuedConnection)
         actions = QHBoxLayout()
         actions.setSpacing(8)
         actions.addStretch(1)
@@ -475,6 +484,8 @@ class MainWindow(QMainWindow):
     def _resize_layout(self):
         self.controls.setFixedWidth(min(640, self.width() - 56))
         self.selection_card.setFixedWidth(min(404, self.controls.width()))
+        if self.message:
+            self.status.setMinimumHeight(max(0, self.status.heightForWidth(self.controls.width())))
         self._size_phone()
         if self.path is not None and not self.receiving:
             self._show_file(self.path.name, self.metadata)
@@ -482,9 +493,11 @@ class MainWindow(QMainWindow):
 
     def _size_phone(self):
         height = min(445, round(self.height() * .54))
-        if (self.path is not None or self.receiving) and self.pages.height() >= 350:
-            # Leave space for the actual status and file controls at minimum window height.
-            height = min(height, max(174, self.pages.height() - self.controls.sizeHint().height() - 28))
+        if self.pages.height() >= 350:
+            layout = self.controls.layout()
+            layout.invalidate()
+            required = max(layout.heightForWidth(self.controls.width()), layout.minimumSize().height())
+            height = min(height, max(100, self.pages.height() - required - 28))
         self.phone_view.setFixedSize(min(590, self.width() - 94), height)
 
     def _resize_nav(self):
@@ -540,18 +553,23 @@ class MainWindow(QMainWindow):
             "Переключаем режим Wi‑Fi" if self._wifi_requested is not None else "Режим Wi‑Fi"
         )
         self.device_chip._drift.sync(True)
-        self.device_chip.setToolTip(self.device_details)
+        caption, details = self.device_caption, self.device_details
+        if self._wifi_install:
+            caption = "Установка по Wi‑Fi"
+            details = "Для установки выбран Wi‑Fi. После завершения проверим связь с iPhone."
+        self.device_chip.setToolTip(details)
         margins = self.device_chip.layout().contentsMargins()
         available = (self.device_chip.width() - self.device_icon.width() - DEVICE_CAPTION_GAP
                      - margins.left() - margins.right())
-        caption = DEVICE_SHORT_CAPTIONS.get(self.device_caption, self.device_caption)
+        accessible_caption = caption
+        caption = DEVICE_SHORT_CAPTIONS.get(caption, caption)
         metrics = self.connection.fontMetrics()
         text = metrics.elidedText(caption, Qt.TextElideMode.ElideRight, available)
         self.connection.setFixedWidth(metrics.horizontalAdvance(text))
         self.connection.setText(text)
-        self.connection.setAccessibleName(self.device_caption)
-        self.connection.setAccessibleDescription(self.device_details)
-        self.connection.setToolTip(self.device_details)
+        self.connection.setAccessibleName(accessible_caption)
+        self.connection.setAccessibleDescription(details)
+        self.connection.setToolTip(details)
         self._resize_nav()
         self.account.setEnabled(enabled)
         self.account.setAccessibleName("Выйти из Apple ID" if self.service.team else "Войти в Apple ID")
@@ -569,6 +587,7 @@ class MainWindow(QMainWindow):
         self.status.setStyleSheet("color: " + {"error": "#ffd0bb", "ok": "#a8ecd8", "neutral": "#d5e6f4"}[self.message_kind] + ";")
         self.status.setText(self.message)
         self.status.setVisible(bool(self.message))
+        self.status.setMinimumHeight(max(0, self.status.heightForWidth(self.controls.width())) if self.message else 0)
         install = self.path is not None and not self.confirmed
         self.primary.setText("Установить на iPhone" if install else ("Выбрать другой IPA" if self.confirmed else "Выбрать IPA"))
         action_height = HOME_ACTION_HEIGHT if install else HOME_PICK_HEIGHT
@@ -585,7 +604,9 @@ class MainWindow(QMainWindow):
         self.phone_view.display("Обработка" if self.operation in ("install", "prepare") else "",
                                 selected=self.path is not None or self.receiving)
         self._size_phone()
-        self.sky.connected(connected)
+        # Polling pauses during installation. Stale discovery does not mean disconnect.
+        if self.operation not in ("prepare", "install") and self.device_caption != WIFI_CHECKING:
+            self.sky.connected(connected)
         if self.library:
             self.library.update_availability()
 
@@ -593,14 +614,32 @@ class MainWindow(QMainWindow):
         self.message, self.message_kind = message, tone
         self._render()
 
+    def _show_progress(self, ticket, stage, percent):
+        if ticket is not self._install_ticket or self._closing:
+            return
+        self.progress.update_stage(percent)
+        self.status.setText(f"Передано {percent}%" if percent is not None else STAGES[stage])
+        self.message = self.status.text()
+
     def _begin(self, kind, message):
+        if kind == "prepare":
+            self._install_ticket = object()
+            self.progress.update_stage(None)
+            self.progress.show()
         self.operation = kind
         self._status(message)
 
     def _finish(self, message="", tone="neutral"):
+        self.progress.hide()
+        self._install_ticket = None
+        refresh_wifi = self._wifi_install
+        self._wifi_install = False
+        if refresh_wifi:
+            self.phone = None
+            self.device_caption, self.device_details = WIFI_CHECKING, WIFI_WAIT_HINT
         self.operation = ""
         self._status(message, tone)
-        if self.monitor_device and not self.poll_timer.isActive() and not self._probing and not self._closing:
+        if self.monitor_device and (refresh_wifi or not self.poll_timer.isActive()) and not self._probing and not self._closing:
             self.poll_timer.start(0)
 
     def _opened(self, future):
@@ -1134,6 +1173,7 @@ class MainWindow(QMainWindow):
             return
         source = self.path
         self.confirmed = False
+        self._wifi_install = phone is not None and phone.get("ConnectionType") == "Network"
         self._begin("prepare", "Проверяем сборку и подпись…")
 
         def prepared(future):
@@ -1150,8 +1190,14 @@ class MainWindow(QMainWindow):
                     return
             self._begin("install", "Устанавливаем приложение. Оставьте iPhone подключённым.")
 
+            ticket = self._install_ticket
+
             def work():
-                result = self.service.execute(plan, password)
+                token = observer.set(lambda stage, percent: self.install_update.emit(ticket, stage, percent))
+                try:
+                    result = self.service.execute(plan, password)
+                finally:
+                    observer.reset(token)
                 try:
                     rows = self.service.entries()
                 except Exception:

@@ -3,7 +3,7 @@
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QPushButton, QVBoxLayout, QWidget
 
-from .widgets import LIGHT, FlowButton, label
+from app.ui.components.widgets import LIGHT, FlowButton, label
 
 
 STYLE = LIGHT + """

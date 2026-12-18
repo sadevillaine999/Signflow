@@ -137,12 +137,15 @@ async fn run() -> Result<(), Report> {
             let path = req["path"].as_str().ok_or_report()?;
             let route = Route::parse(req["transport"].as_str())?;
             let expected = Identity::read(&req)?;
+            emit(json!({"event":"progress","stage":"device"}));
             let endpoint = Endpoint::open(udid, route, network_phone::requested_id(&req)?).await?;
             let phone = endpoint.phone().await?;
             let name = phone["ProductName"].as_str().ok_or_report()?;
+            emit(json!({"event":"progress","stage":"register"}));
             loader.get_dev_session()
                 .ensure_device_registered(&team, name, udid, None)
                 .await.context("Failed to register device")?;
+            emit(json!({"event":"progress","stage":"sign"}));
             let signed = loader.sign_app(path.into(), Some(team.clone()), false, Some(|_: f32| async {}))
                 .await.context("Failed to sign app")?;
             endpoint.install(&signed, &expected, true).await?;

@@ -9,8 +9,8 @@ from PySide6.QtGui import QQuaternion
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel
 
-from app.ui import carousel
-from app.ui.library import Library
+from app.ui.components import carousel
+from app.ui.pages.library import Library
 
 
 def records(count):
@@ -161,7 +161,7 @@ def test_seven_distinct_window_icons_are_embedded(native, qapp):
 
 @pytest.mark.parametrize("dimensions", [(1280, 720), (568, 560)])
 def test_device_chip_is_passive_and_no_hero_copy_remains(native, pump, monkeypatch, dimensions):
-    from app import usb
+    from app.integrations import usb
     from app.ui.main_window import CONNECT_HINT
 
     phone = {"Udid": "visual-test-only", "ProductVersion": "19.2", "ConnectionType": "USB"}
@@ -282,7 +282,7 @@ def test_phone_does_not_show_keyboard_markers_after_pointer_focus(native, qapp):
 def test_modal_navigation_restores_only_genuine_keyboard_cue(native, pump, monkeypatch, panel):
     from unittest.mock import Mock
 
-    monkeypatch.setattr("app.ui.widgets.animated", lambda: False)
+    monkeypatch.setattr("app.ui.components.widgets.animated", lambda: False)
     window = native()
     if panel == "history":
         invoker, page_attr, close_attr = window.history_button, "library", "close_btn"

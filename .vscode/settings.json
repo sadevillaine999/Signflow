@@ -1,0 +1,11 @@
+{
+  "files.exclude": {
+    "**/__pycache__": true,
+    "**/.pytest_cache": true,
+    "**/.ruff_cache": true,
+    ".venv": true,
+    "build": true,
+    "apple/target": true,
+    "Signflow.spec": true
+  }
+}

@@ -9,8 +9,9 @@ from zipfile import ZipFile
 
 import pytest
 
-from app import apple, quick, usb
-from app.ipa import Metadata
+from app.integrations import apple, usb
+from app import installer as installer_module
+from app.packages.ipa import Metadata
 
 
 PHONE = "SYNTHETIC-ONE"
@@ -223,13 +224,13 @@ def test_local_install_requires_exact_same_route_device_inventory_before_history
     subprocess_script, monkeypatch, tmp_path, result, code, success,
 ):
     cases, _ = subprocess_script
-    installer = quick.Installer(tmp_path)
+    installer = installer_module.Installer(tmp_path)
     installer.set_wifi_enabled(True)
     source = local_ipa(tmp_path)
-    monkeypatch.setattr(quick, "prepare", lambda *args: (5, META, source, None))
+    monkeypatch.setattr(installer_module, "prepare", lambda *args: (5, META, source, None))
     record = Mock()
-    monkeypatch.setattr(quick.history, "record", record)
-    monkeypatch.setattr(quick.history, "expiration", lambda _: "synthetic-expiry")
+    monkeypatch.setattr(installer_module.history, "record", record)
+    monkeypatch.setattr(installer_module.history, "expiration", lambda _: "synthetic-expiry")
     discover(cases, route(PHONE, "Network"))
     describe(cases)
     plan = installer.plan(source, installer.probe())
@@ -245,10 +246,10 @@ def test_local_install_requires_exact_same_route_device_inventory_before_history
 
 
 def test_plan_disallows_network_without_opt_in_and_when_toggle_changed(monkeypatch, tmp_path):
-    installer = quick.Installer(tmp_path)
+    installer = installer_module.Installer(tmp_path)
     source = local_ipa(tmp_path)
     prepare = Mock(return_value=(5, META, source, None))
-    monkeypatch.setattr(quick, "prepare", prepare)
+    monkeypatch.setattr(installer_module, "prepare", prepare)
     with pytest.raises(ValueError, match="Сначала разрешите"):
         installer.plan(source, phone(PHONE, "Network"))
     prepare.assert_not_called()
@@ -266,19 +267,19 @@ def test_apple_managed_install_pins_team_bundle_and_only_records_verified_succes
 ):
     # No Session constructor, login, vault, process I/O, or real Apple profile.
     cases, _ = subprocess_script
-    installer = quick.Installer(tmp_path)
+    installer = installer_module.Installer(tmp_path)
     installer.set_wifi_enabled(True)
     session = apple.Session.__new__(apple.Session)
     session.team = "synthetic-team"
     installer.session = session
     source = local_ipa(tmp_path)
-    monkeypatch.setattr(quick.history, "archive", lambda *args: (13, source, META))
+    monkeypatch.setattr(installer_module.history, "archive", lambda *args: (13, source, META))
     monkeypatch.setattr(apple, "read_ipa", lambda _: META)
     monkeypatch.setattr(apple, "unpack", lambda path, folder, **kw: folder / "Demo.app")
     monkeypatch.setattr(apple, "expiration", lambda _: "synthetic-expiry")
     monkeypatch.setattr(usb, "confirm", Mock(side_effect=AssertionError("legacy Go confirm cannot check Wi-Fi")))
     record = Mock()
-    monkeypatch.setattr(quick.history, "record", record)
+    monkeypatch.setattr(installer_module.history, "record", record)
     discover(cases, route(PHONE, "Network"))
     describe(cases)
     plan = installer.plan(source, installer.probe())
@@ -305,11 +306,11 @@ def test_wired_only_late_cable_loss_never_mutates_or_verifies_over_same_phone_wi
     subprocess_script, monkeypatch, tmp_path, phase,
 ):
     cases, calls = subprocess_script
-    installer = quick.Installer(tmp_path)
+    installer = installer_module.Installer(tmp_path)
     source = local_ipa(tmp_path)
-    monkeypatch.setattr(quick, "prepare", lambda *args: (5, META, source, None))
+    monkeypatch.setattr(installer_module, "prepare", lambda *args: (5, META, source, None))
     record = Mock()
-    monkeypatch.setattr(quick.history, "record", record)
+    monkeypatch.setattr(installer_module.history, "record", record)
     discover(cases, route(PHONE, "USB"), route(PHONE, "Network"), usb_only=True)
     describe(cases, transport="USB")
     plan = installer.plan(source, installer.probe())

@@ -2,22 +2,24 @@ import json
 import re
 import subprocess
 import sys
+from time import monotonic
+from app.progress import report, STAGES
 from pathlib import Path
 from queue import Empty, Queue
 from tempfile import TemporaryDirectory
 from threading import Thread
 
-from . import usb
-from .history import expiration
-from .ipa import Metadata, read_ipa
-from .signing import unpack
+from app.integrations import usb
+from app.storage.history import expiration
+from app.packages.ipa import Metadata, read_ipa
+from app.packages.signing import unpack
 
 
 def executable():
     if getattr(sys, "frozen", False):
         return Path(sys._MEIPASS) / "ipa-account.exe"
     return (
-        Path(__file__).resolve().parents[1]
+        Path(__file__).resolve().parents[2]
         / "apple"
         / "target"
         / "debug"
@@ -89,7 +91,21 @@ class Session:
                 raise usb.InstallOutcomeUnknown() from exc
             raise ValueError("Сеанс прерван. Войдите снова.") from exc
         try:
-            event = self.events.get(timeout=timeout)
+            deadline = monotonic() + timeout
+            while True:
+                remaining = deadline - monotonic()
+                if remaining <= 0:
+                    raise Empty
+                event = self.events.get(timeout=remaining)
+                if not installing or not isinstance(event, dict) or event.get("event") != "progress":
+                    break
+                stage = event.get("stage")
+                percent = event.get("percent")
+                if not isinstance(stage, str) or stage not in STAGES:
+                    break
+                if stage == "upload" and (type(percent) is not int or not 0 <= percent <= 100):
+                    break
+                report(stage, percent if stage == "upload" else None)
         except Empty as exc:
             self.close()
             if installing:
@@ -100,6 +116,8 @@ class Session:
             self.close()
             raise usb.InstallOutcomeUnknown()
         if event["event"] == "install_failed":
+            if installing and event.get("install_state") == "rejected":
+                raise ValueError(usb.rejection_message(event))
             if installing and event.get("install_state") != "not_dispatched":
                 raise usb.InstallOutcomeUnknown()
             message = failure_message(event, bool(self.team))
@@ -145,11 +163,13 @@ class Session:
         if not self.team:
             raise ValueError("Сначала войдите в Apple ID.")
         route = "USB" if transport is None else transport
+        report("device")
         phone = usb.routed_phone(udid, route, device_id=device_id)
         if not phone or phone["Udid"] != udid:
             raise ValueError("iPhone отключён или заменён.")
         connected_id = phone.get("MuxDeviceID", device_id)
         with TemporaryDirectory() as folder:
+            report("unpack")
             meta = read_ipa(path)
             bundle = unpack(path, Path(folder), allow_nested=True)
             signed = Metadata(meta.name, f"{meta.bundle_id}.{self.team}", meta.version, meta.build)

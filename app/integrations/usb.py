@@ -115,6 +115,12 @@ WIFI_HINT = (
 )
 ROUTES = {"USB", "Network"}
 TRANSFER_ERRORS = {
+    "rejected": "iPhone отклонил установку приложения.",
+    "identity_mismatch": "iOS отклонила обновление. Проверьте, что приложение подписано той же командой Apple.",
+    "verification_failed": "iPhone не смог проверить пакет приложения. Проверьте подпись и профиль приложения.",
+    "storage_full": "Для установки недостаточно места на iPhone.",
+    "ios_version": "Для приложения нужна более новая версия iOS.",
+    "stalled": "iPhone не ответил за минуту при передаче файлов. Проверьте соединение.",
     "bridge": "Служба подключения Apple не отвечает. Откройте «Устройства Apple» и проверьте, виден ли там iPhone.",
     "helper": "Не удалось запустить компонент Signflow для подключения к iPhone. Проверьте файлы Signflow.",
     "probe_timeout": "Проверка подключения iPhone не завершилась вовремя. Проверьте, виден ли iPhone в «Устройствах Apple».",
@@ -137,6 +143,13 @@ def _valid_udid(value):
 INSTALL_NOT_DISPATCHED = "Команда установки на iPhone не отправлена."
 
 
+def rejection_message(event):
+    reason = event.get("reason")
+    if reason not in ("identity_mismatch", "verification_failed", "storage_full", "ios_version"):
+        reason = "rejected"
+    return TRANSFER_ERRORS[reason]
+
+
 class InstallOutcomeUnknown(ValueError):
     def __init__(self):
         super().__init__(
@@ -147,7 +160,7 @@ class InstallOutcomeUnknown(ValueError):
 
 def _routed_bridge(request, *, timeout=14):
     # Lazy import keeps the existing Apple account wrapper independent of USB discovery at import.
-    from .apple import executable
+    from app.integrations.apple import executable
 
     installing = request.get("action") == "install_ipa"
     try:
@@ -179,6 +192,8 @@ def _routed_bridge(request, *, timeout=14):
             raise InstallOutcomeUnknown()
         raise ValueError("Служба iPhone вернула неполный ответ.")
     if proc.returncode or result.get("event") == "device_error":
+        if installing and result.get("event") == "device_error" and result.get("install_state") == "rejected":
+            raise ValueError(rejection_message(result))
         if installing and (result.get("event") != "device_error"
                            or result.get("install_state") != "not_dispatched"):
             raise InstallOutcomeUnknown()

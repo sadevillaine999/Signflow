@@ -11,8 +11,8 @@ from PySide6.QtWidgets import (
     QScrollArea, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
-from .carousel import Carousel
-from .widgets import LIGHT, FlowButton, image, label
+from app.ui.components.carousel import Carousel
+from app.ui.components.widgets import LIGHT, FlowButton, image, label
 
 
 def display_name(row):

@@ -4,7 +4,7 @@ from PySide6.QtCore import QRegularExpression, Qt
 from PySide6.QtGui import QRegularExpressionValidator
 from PySide6.QtWidgets import QCheckBox, QComboBox, QDialog, QHBoxLayout, QLineEdit, QVBoxLayout
 
-from .widgets import LIGHT, FlowButton, label
+from app.ui.components.widgets import LIGHT, FlowButton, label
 
 
 def form(dialog, title, lead):

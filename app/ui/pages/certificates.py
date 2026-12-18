@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
     QStyledItemDelegate, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from .ui.widgets import FlowButton, label
+from app.ui.components.widgets import FlowButton, label
 
 
 # Paper, type and row tints are taken from the embedded History sheet.

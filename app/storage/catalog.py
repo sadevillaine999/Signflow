@@ -7,9 +7,9 @@ from uuid import uuid4
 
 from sqlalchemy import URL, create_engine, text
 
-from .database import migrate
-from .ipa import read_ipa
-from .limits import check_ipa_size, check_space
+from app.storage.database import migrate
+from app.packages.ipa import read_ipa
+from app.packages.limits import check_ipa_size, check_space
 
 
 class Catalog:

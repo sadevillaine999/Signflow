@@ -8,7 +8,7 @@ from PySide6.QtGui import QAccessible
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QPushButton
 
-from app.quick import Installer
+from app.installer import Installer
 from test_native_workflow import PHONE, ipa
 
 
@@ -147,7 +147,7 @@ def test_old_inflight_probe_cannot_restore_ready_during_wifi_change(native, pump
 @pytest.mark.parametrize("wifi", [False, True])
 @pytest.mark.parametrize("dimensions", [(568, 560), (1280, 720)])
 def test_bridge_and_helper_faults_are_not_empty_device_lists(native, pump, tmp_path, wifi, dimensions):
-    from app import usb
+    from app.integrations import usb
     from app.ui.main_window import (
         BRIDGE_HINT, BRIDGE_UNAVAILABLE, HELPER_HINT, HELPER_UNAVAILABLE, NO_PHONE, PROBE_FAILED,
     )
