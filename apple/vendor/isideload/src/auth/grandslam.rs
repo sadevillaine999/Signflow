@@ -1,9 +1,10 @@
 use super::middleware::WasmProxyMiddleware;
 use plist::Dictionary;
 use plist_macro::plist_to_xml_string;
-use plist_macro::pretty_print_dictionary;
 #[cfg(not(feature = "wasm"))]
 use reqwest::Certificate;
+#[cfg(not(feature = "wasm"))]
+use std::time::Duration;
 use reqwest::{
     ClientBuilder,
     header::{HeaderMap, HeaderValue},
@@ -15,7 +16,11 @@ use tracing::warn;
 
 #[cfg(not(feature = "wasm"))]
 use crate::sideload::cert_identity::APPLE_ROOT;
-use crate::{SideloadError, anisette::AnisetteClientInfo, util::plist::PlistDataExtract};
+use crate::{
+    SideloadError,
+    anisette::AnisetteClientInfo,
+    util::plist::{PlistDataExtract, SensitivePlistAttachment},
+};
 
 const URL_BAG: &str = "https://gsa.apple.com/grandslam/GsService2/lookup";
 
@@ -142,48 +147,62 @@ impl GrandSlam {
         additional_headers: Option<HeaderMap>,
         retry_limit: Option<u32>,
     ) -> Result<Dictionary, Report> {
-        let result = self
-            .post(url)?
-            .headers(
-                additional_headers
-                    .clone()
-                    .unwrap_or_else(reqwest::header::HeaderMap::new),
-            )
-            .body(plist_to_xml_string(body))
-            .send()
-            .await
-            .context("Failed to send grandslam request")?;
+        let max_retries = retry_limit.unwrap_or(0).min(10);
+        let body_xml = plist_to_xml_string(body);
+        let mut attempt = 0u32;
 
-        if let Some(retries) = retry_limit
-            && result.status() == reqwest::StatusCode::TOO_MANY_REQUESTS
-        {
-            if retries > 0 {
-                warn!(
-                    "Received 429 Too Many Requests, retrying request ({} retries left)",
-                    retries
-                );
-                return Box::pin(self.plist_request(
-                    url,
-                    body,
-                    additional_headers,
-                    Some(retries - 1),
-                ))
-                .await;
-            } else {
+        let resp = loop {
+            let result = self
+                .post(url)?
+                .headers(
+                    additional_headers
+                        .clone()
+                        .unwrap_or_else(reqwest::header::HeaderMap::new),
+                )
+                .body(body_xml.clone())
+                .send()
+                .await
+                .context("Failed to send grandslam request")?;
+
+            if retry_limit.is_some() && result.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                if attempt < max_retries {
+                    let retry_after_secs = result
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .map(|s| s.clamp(1, 60));
+                    let backoff_secs = retry_after_secs.unwrap_or_else(|| 1u64 << attempt.min(5));
+                    let remaining = max_retries - attempt;
+                    warn!(
+                        "Received 429 Too Many Requests, waiting {}s before retry ({} retries left)",
+                        backoff_secs, remaining
+                    );
+                    #[cfg(not(feature = "wasm"))]
+                    tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                    attempt += 1;
+                    continue;
+                }
                 bail!("Received 429 Too Many Requests, no retries left");
             }
-        }
 
-        let resp = result
-            .error_for_status()
-            .context("Received error response from grandslam")?
-            .text()
-            .await
-            .context("Failed to read grandslam response as text")?;
+            break result
+                .error_for_status()
+                .context("Received error response from grandslam")?
+                .text()
+                .await
+                .context("Failed to read grandslam response as text")?;
+        };
 
         let dict: Dictionary = plist::from_bytes(resp.as_bytes())
             .context("Failed to parse grandslam response plist")
-            .attach_with(|| resp.clone())?;
+            .attach_with(|| {
+                if std::env::var("DEBUG_SENSITIVE").is_ok() {
+                    resp.clone()
+                } else {
+                    "<Potentially sensitive data - set DEBUG_SENSITIVE env variable to see contents>".to_string()
+                }
+            })?;
 
         let response_plist = dict
             .get("Response")
@@ -191,7 +210,7 @@ impl GrandSlam {
             .cloned()
             .ok_or_else(|| {
                 report!("grandslam response missing 'Response'")
-                    .attach(pretty_print_dictionary(&dict))
+                    .attach(SensitivePlistAttachment::new(dict))
             })?;
 
         Ok(response_plist)
@@ -225,10 +244,6 @@ impl GrandSlam {
             "X-Apple-App-Info",
             HeaderValue::from_static("com.apple.gs.xcode.auth"),
         );
-        headers.insert(
-            reqwest::header::CONNECTION,
-            HeaderValue::from_static("close"),
-        );
 
         Ok(headers)
     }
@@ -249,10 +264,11 @@ impl GrandSlam {
         #[cfg(not(feature = "wasm"))]
         let client = ClientBuilder::new()
             .add_root_certificate(cert)
+            .connect_timeout(Duration::from_secs(15))
+            .timeout(Duration::from_secs(30))
             .http1_title_case_headers()
             .danger_accept_invalid_certs(debug)
             .connection_verbose(debug)
-            // .pool_max_idle_per_host(0)
             .build()?;
         #[cfg(feature = "wasm")]
         let client = ClientBuilder::new().build()?;
@@ -286,5 +302,26 @@ impl GrandSlamErrorChecker for Dictionary {
         }
 
         Ok(self)
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::GrandSlam;
+    use crate::anisette::AnisetteClientInfo;
+
+    #[test]
+    fn base_headers_does_not_inject_connection_close() {
+        let info = AnisetteClientInfo {
+            client_info: "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>".into(),
+            user_agent: "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0".into(),
+        };
+        for sms in [false, true] {
+            let headers = GrandSlam::base_headers(&info, sms).unwrap();
+            assert!(
+                !headers.contains_key(reqwest::header::CONNECTION),
+                "base_headers(sms={sms}) must not inject Connection: close (breaks HTTP/2 & keep-alive pooling)"
+            );
+        }
     }
 }

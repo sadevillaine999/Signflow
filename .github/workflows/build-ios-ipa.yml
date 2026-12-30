@@ -1,0 +1,84 @@
+name: Build SignflowRefresh iOS IPA
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - "apple/signflow-ios-core/**"
+      - "ios/**"
+      - ".github/workflows/build-ios-ipa.yml"
+  pull_request:
+    paths:
+      - "apple/signflow-ios-core/**"
+      - "ios/**"
+      - ".github/workflows/build-ios-ipa.yml"
+
+jobs:
+  build-ios-ipa:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain with iOS target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Fetch locked Cargo dependencies
+        run: cargo fetch --locked --manifest-path apple/Cargo.toml
+
+      - name: Run Rust core tests cleanly
+        run: cargo test --manifest-path apple/Cargo.toml --offline --locked -p signflow-ios-core
+
+      - name: Build signflow-ios-core static library for arm64 iOS
+        run: cargo build --manifest-path apple/Cargo.toml --offline --release --locked --target aarch64-apple-ios -p signflow-ios-core
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec ios/project.yml
+
+      - name: Build unsigned SignflowRefresh (Free Personal Team)
+        run: |
+          xcodebuild build \
+            -project ios/SignflowRefresh.xcodeproj \
+            -scheme SignflowRefresh \
+            -configuration Release \
+            -sdk iphoneos \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            SYMROOT="${{ runner.temp }}/build-free"
+
+      - name: Build unsigned SignflowRefreshFull (Paid Developer with NEPacketTunnel)
+        run: |
+          xcodebuild build \
+            -project ios/SignflowRefresh.xcodeproj \
+            -scheme SignflowRefreshFull \
+            -configuration Release \
+            -sdk iphoneos \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            SYMROOT="${{ runner.temp }}/build-full"
+
+      - name: Package unsigned IPAs
+        run: |
+          mkdir -p "${{ runner.temp }}/ipa-free/Payload" "${{ runner.temp }}/ipa-full/Payload" "${{ runner.temp }}/out"
+          cp -R "${{ runner.temp }}/build-free/Release-iphoneos/SignflowRefresh.app" "${{ runner.temp }}/ipa-free/Payload/"
+          cp -R "${{ runner.temp }}/build-full/Release-iphoneos/SignflowRefreshFull.app" "${{ runner.temp }}/ipa-full/Payload/"
+          (cd "${{ runner.temp }}/ipa-free" && zip -qry "${{ runner.temp }}/out/SignflowRefresh-unsigned.ipa" Payload)
+          (cd "${{ runner.temp }}/ipa-full" && zip -qry "${{ runner.temp }}/out/SignflowRefreshFull-unsigned.ipa" Payload)
+
+      - name: Upload unsigned IPA artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: SignflowRefresh-iOS-IPAs
+          path: "${{ runner.temp }}/out/*.ipa"

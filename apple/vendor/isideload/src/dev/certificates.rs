@@ -110,13 +110,13 @@ pub trait CertificatesApi {
             .into_iter()
             .filter(|c| {
                 if let Some(platform) = &c.certificate_platform {
-                    platform.to_lowercase() == "ios"
+                    platform.eq_ignore_ascii_case("ios")
                 } else if let Some(cert_type) = &c.certificate_type {
                     if let Some(platform) = &cert_type.platform {
-                        platform.to_lowercase() == "ios"
+                        platform.eq_ignore_ascii_case("ios")
                     } else {
-                        // an "Apple Development" certificate
-                        false
+                        // Cross-platform "Apple Development" certificates report platform = None.
+                        true
                     }
                 } else {
                     true
@@ -178,5 +178,107 @@ pub trait CertificatesApi {
 impl CertificatesApi for DeveloperSession {
     fn developer_session(&mut self) -> &mut DeveloperSession {
         self
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    struct StubCertsApi {
+        certs: Vec<DevelopmentCertificate>,
+    }
+
+    #[async_trait::async_trait]
+    impl CertificatesApi for StubCertsApi {
+        fn developer_session(&mut self) -> &mut DeveloperSession {
+            unreachable!("StubCertsApi overrides list_all_development_certs")
+        }
+
+        async fn list_all_development_certs(
+            &mut self,
+            _team: &DeveloperTeam,
+            _device_type: impl Into<Option<DeveloperDeviceType>> + Send,
+        ) -> Result<Vec<DevelopmentCertificate>, Report> {
+            Ok(self.certs.clone())
+        }
+    }
+
+    #[test]
+    fn list_ios_certs_keeps_apple_development_certificates() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut api = StubCertsApi {
+                certs: vec![
+                    DevelopmentCertificate {
+                        name: Some("Apple Development: Test".into()),
+                        certificate_id: Some("C1".into()),
+                        serial_number: Some("1111".into()),
+                        machine_id: None,
+                        machine_name: Some("Signflow".into()),
+                        cert_content: None,
+                        certificate_platform: None,
+                        certificate_type: Some(CertificateType {
+                            certificate_type_display_id: Some("DK48".into()),
+                            name: Some("Apple Development".into()),
+                            platform: None,
+                            permission_type: None,
+                            distribution_type: None,
+                            distribution_method: None,
+                            owner_type: None,
+                            days_overlap: None,
+                            max_active_certs: None,
+                        }),
+                        status: Some("Issued".into()),
+                        status_code: Some(0),
+                        expiration_date: None,
+                    },
+                    DevelopmentCertificate {
+                        name: Some("iOS Development: Legacy".into()),
+                        certificate_id: Some("C2".into()),
+                        serial_number: Some("2222".into()),
+                        machine_id: None,
+                        machine_name: Some("Signflow".into()),
+                        cert_content: None,
+                        certificate_platform: Some("ios".into()),
+                        certificate_type: None,
+                        status: Some("Issued".into()),
+                        status_code: Some(0),
+                        expiration_date: None,
+                    },
+                    DevelopmentCertificate {
+                        name: Some("Mac Development".into()),
+                        certificate_id: Some("C3".into()),
+                        serial_number: Some("3333".into()),
+                        machine_id: None,
+                        machine_name: Some("Mac".into()),
+                        cert_content: None,
+                        certificate_platform: Some("macOS".into()),
+                        certificate_type: None,
+                        status: Some("Issued".into()),
+                        status_code: Some(0),
+                        expiration_date: None,
+                    },
+                ],
+            };
+            let team = DeveloperTeam {
+                name: Some("Team".into()),
+                team_id: "TEAM123".into(),
+                r#type: None,
+                status: None,
+            };
+            let ios = api.list_ios_certs(&team).await.unwrap();
+            let serials: Vec<&str> = ios
+                .iter()
+                .filter_map(|c| c.serial_number.as_deref())
+                .collect();
+            assert_eq!(
+                serials,
+                vec!["1111", "2222"],
+                "list_ios_certs must retain Apple Development certs with platform=None alongside iOS certs"
+            );
+        });
     }
 }

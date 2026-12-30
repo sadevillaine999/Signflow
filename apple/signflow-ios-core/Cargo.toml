@@ -1,0 +1,27 @@
+[package]
+name = "signflow-ios-core"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "signflow_ios_core"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+base64 = "0.22"
+idevice = { version = "=0.1.68", default-features = false, features = ["ring", "afc", "installation_proxy"] }
+isideload = { path = "../vendor/isideload", version = "=0.6.4", default-features = false, features = ["install", "fs-storage", "tokio-mt"] }
+plist = "=1.10.5"
+ring = "0.17"
+rootcause = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "fs", "macros", "sync"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+uuid = { version = "1", features = ["v4"] }
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+rcgen = "=0.14.12"
+tempfile = "3"

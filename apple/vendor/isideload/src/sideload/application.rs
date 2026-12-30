@@ -16,11 +16,36 @@ use zip::ZipArchive;
 
 pub struct Application {
     pub bundle: Bundle,
-    //pub temp_path: PathBuf,
+    extracted_dir: Option<PathBuf>,
+}
+
+struct TempDirCleanup(Option<PathBuf>);
+
+impl Drop for TempDirCleanup {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = isideload_vfs::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+impl Drop for Application {
+    fn drop(&mut self) {
+        if let Some(dir) = self.extracted_dir.take() {
+            let _ = isideload_vfs::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 impl Application {
+    pub(crate) fn take_extracted_dir(&mut self) -> Option<PathBuf> {
+        self.extracted_dir.take()
+    }
+
     pub fn new(path: PathBuf) -> Result<Self, Report> {
+        const MAX_IPA_ENTRIES: usize = 16_384;
+        const MAX_IPA_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
         if !isideload_vfs::fs::metadata(&path).is_ok() {
             bail!(SideloadError::InvalidBundle(
                 "Application path does not exist".to_string(),
@@ -28,31 +53,73 @@ impl Application {
         }
 
         let mut bundle_path = path.clone();
-        //let mut temp_path = PathBuf::new();
+        let mut extracted_guard = TempDirCleanup(None);
 
         if isideload_vfs::fs::metadata(&bundle_path)?.is_file() {
             let temp_dir = isideload_vfs::fs::temp_dir();
-            let temp_path = temp_dir.join(
-                path.file_name()
-                    .ok_or_report()?
-                    .to_string_lossy()
-                    .to_string()
-                    + "_extracted",
-            );
-            if isideload_vfs::fs::metadata(&temp_path).is_ok() {
-                isideload_vfs::fs::remove_dir_all(&temp_path)
-                    .context("Failed to remove existing temporary directory")?;
-            }
+            let temp_path = temp_dir.join(format!("isideload-{}", uuid::Uuid::new_v4()));
             isideload_vfs::fs::create_dir_all(&temp_path)
                 .context("Failed to create temporary directory")?;
+            extracted_guard = TempDirCleanup(Some(temp_path.clone()));
 
             let file = File::open(&path).context("Failed to open application archive")?;
             let mut archive =
                 ZipArchive::new(file).context("Failed to open application archive")?;
+            if archive.len() > MAX_IPA_ENTRIES {
+                bail!(SideloadError::InvalidBundle(
+                    "Application archive contains too many entries".to_string(),
+                ));
+            }
 
-            archive
-                .extract(&temp_path)
-                .context("Failed to extract application archive")?;
+            let mut total_bytes: u64 = 0;
+            let mut buf = [0u8; 64 * 1024];
+            for idx in 0..archive.len() {
+                use std::io::{Read, Write};
+                let mut entry = archive
+                    .by_index(idx)
+                    .context("Failed to read application archive entry")?;
+                if entry.is_symlink() {
+                    bail!(SideloadError::InvalidBundle(
+                        "Symlinks inside IPA archive are not supported".to_string(),
+                    ));
+                }
+                let Some(rel_path) = entry.enclosed_name() else {
+                    bail!(SideloadError::InvalidBundle(
+                        "Archive entry escapes temporary extraction directory".to_string(),
+                    ));
+                };
+                let out_path = temp_path.join(rel_path);
+                if entry.is_dir() {
+                    isideload_vfs::fs::create_dir_all(&out_path)
+                        .context("Failed to create extracted directory")?;
+                    continue;
+                }
+                if let Some(parent) = out_path.parent() {
+                    isideload_vfs::fs::create_dir_all(parent)
+                        .context("Failed to create extracted parent directory")?;
+                }
+                let mut out_file = File::create(&out_path)
+                    .context("Failed to create extracted archive file")?;
+                loop {
+                    let n = entry
+                        .read(&mut buf)
+                        .context("Failed to decompress application archive entry")?;
+                    if n == 0 {
+                        break;
+                    }
+                    total_bytes = total_bytes
+                        .checked_add(n as u64)
+                        .ok_or_else(|| report!(SideloadError::InvalidBundle("Archive size overflow".into())))?;
+                    if total_bytes > MAX_IPA_TOTAL_BYTES {
+                        bail!(SideloadError::InvalidBundle(
+                            "Application archive exceeds maximum uncompressed size limit".to_string(),
+                        ));
+                    }
+                    out_file
+                        .write_all(&buf[..n])
+                        .context("Failed to write extracted archive file")?;
+                }
+            }
 
             let payload_folder = temp_path.join("Payload");
             if isideload_vfs::fs::metadata(&payload_folder).is_ok() && payload_folder.is_dir() {
@@ -92,7 +159,8 @@ impl Application {
         let bundle = Bundle::new(bundle_path)?;
 
         Ok(Application {
-            bundle, /*temp_path*/
+            bundle,
+            extracted_dir: extracted_guard.0.take(),
         })
     }
 
@@ -126,19 +194,26 @@ impl Application {
         let extensions = self.bundle.app_extensions_mut();
         for ext in extensions.iter_mut() {
             if let Some(id) = ext.bundle_identifier() {
-                if !(id.starts_with(main_app_bundle_id) && id.len() > main_app_bundle_id.len()) {
+                let Some(suffix) = id
+                    .strip_prefix(main_app_bundle_id)
+                    .filter(|s| s.starts_with('.'))
+                else {
                     bail!(SideloadError::InvalidBundle(format!(
                         "Extension {} is not part of the main app bundle identifier: {}",
                         ext.bundle_name().unwrap_or("Unknown"),
                         id
                     )));
-                } else {
-                    ext.set_bundle_identifier(&format!(
-                        "{}{}",
-                        main_app_id_str,
-                        &id[main_app_bundle_id.len()..]
-                    ));
+                };
+                if main_app_id_str == main_app_bundle_id {
+                    continue;
                 }
+                if let Some(team_suffix) = main_app_id_str.strip_prefix(main_app_bundle_id)
+                    && suffix.starts_with(team_suffix)
+                    && suffix[team_suffix.len()..].starts_with('.')
+                {
+                    continue;
+                }
+                ext.set_bundle_identifier(&format!("{main_app_id_str}{suffix}"));
             }
         }
         self.bundle.set_bundle_identifier(main_app_id_str);
@@ -204,13 +279,17 @@ impl Application {
             }
         }
 
-        for bundle in app_ids_to_register {
-            let id = bundle.bundle_identifier().unwrap_or("");
-            let name = bundle.bundle_name().unwrap_or("");
-            dev_session.add_app_id(team, name, id, None).await?;
-        }
-        let list_app_id_response = dev_session.list_app_ids(team, None).await?;
-        let app_ids: Vec<_> = list_app_id_response
+        let final_app_ids_response = if app_ids_to_register.is_empty() {
+            list_app_ids_response
+        } else {
+            for bundle in app_ids_to_register {
+                let id = bundle.bundle_identifier().unwrap_or("");
+                let name = bundle.bundle_name().unwrap_or("");
+                dev_session.add_app_id(team, name, id, None).await?;
+            }
+            dev_session.list_app_ids(team, None).await?
+        };
+        let app_ids: Vec<_> = final_app_ids_response
             .app_ids
             .into_iter()
             .filter(|app_id| {
@@ -222,5 +301,56 @@ impl Application {
 
         info!("Registered app IDs");
         Ok(app_ids)
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use std::io::Write;
+    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn k14_application_extraction_uses_isolated_tempdirs_and_cleans_up_on_drop() {
+        let root = std::env::temp_dir().join(format!("sf-app-k14-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("d1")).unwrap();
+        std::fs::create_dir_all(root.join("d2")).unwrap();
+        let _guard = TempDirGuard(root.clone());
+
+        let make_ipa = |dest: &PathBuf, id: &str| {
+            let f = std::fs::File::create(dest).unwrap();
+            let mut z = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            z.start_file("Payload/App.app/Info.plist", opts).unwrap();
+            let plist = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>{id}</string><key>CFBundleName</key><string>App</string></dict></plist>"#
+            );
+            z.write_all(plist.as_bytes()).unwrap();
+            z.finish().unwrap();
+        };
+
+        // Two IPAs sharing identical filename `App.ipa` must extract to distinct isolated temp dirs (no collision!).
+        let ipa1 = root.join("d1/App.ipa");
+        let ipa2 = root.join("d2/App.ipa");
+        make_ipa(&ipa1, "com.test.one");
+        make_ipa(&ipa2, "com.test.two");
+
+        let app1 = Application::new(ipa1).unwrap();
+        let app2 = Application::new(ipa2).unwrap();
+        assert_ne!(
+            app1.bundle.bundle_dir, app2.bundle.bundle_dir,
+            "identical filenames must not extract to the same shared %TEMP%/App.ipa_extracted path"
+        );
+        let dir1 = app1.bundle.bundle_dir.clone();
+        drop(app1);
+        assert!(!dir1.exists(), "dropping Application must clean up extracted temp dir");
+        drop(app2);
     }
 }

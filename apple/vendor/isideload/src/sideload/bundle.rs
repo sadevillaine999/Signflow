@@ -4,10 +4,7 @@
 use isideload_vfs::fs::File;
 use plist::{Dictionary, Value, to_writer_binary};
 use rootcause::prelude::*;
-use std::{
-    io::BufWriter,
-    path::{Path, PathBuf},
-};
+use std::{io::BufWriter, path::PathBuf};
 
 use crate::SideloadError;
 
@@ -18,11 +15,39 @@ pub struct Bundle {
 
     app_extensions: Vec<Bundle>,
     frameworks: Vec<Bundle>,
-    _libraries: Vec<String>,
+}
+
+const MAX_BUNDLE_DEPTH: usize = 6;
+
+fn is_symlink_or_reparse(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 impl Bundle {
     pub fn new(bundle_dir: PathBuf) -> Result<Self, Report> {
+        Self::new_with_depth(bundle_dir, 0)
+    }
+
+    fn new_with_depth(bundle_dir: PathBuf, depth: usize) -> Result<Self, Report> {
+        if depth > MAX_BUNDLE_DEPTH {
+            bail!(SideloadError::InvalidBundle(
+                "Bundle sub-hierarchy exceeds maximum nesting depth".to_string(),
+            ));
+        }
         let mut bundle_path = bundle_dir;
         // Remove trailing slash/backslash
         if let Some(path_str) = bundle_path.to_str()
@@ -31,7 +56,18 @@ impl Bundle {
             bundle_path = PathBuf::from(&path_str[..path_str.len() - 1]);
         }
 
+        if is_symlink_or_reparse(&bundle_path) {
+            bail!(SideloadError::InvalidBundle(
+                "Symlinks and reparse points are not allowed in bundle paths".to_string(),
+            ));
+        }
+
         let info_plist_path = bundle_path.join("Info.plist");
+        if is_symlink_or_reparse(&info_plist_path) {
+            bail!(SideloadError::InvalidBundle(
+                "Info.plist cannot be a symlink".to_string(),
+            ));
+        }
         assert_bundle(
             isideload_vfs::fs::metadata(&info_plist_path).is_ok(),
             &format!("No Info.plist here: {}", info_plist_path.display()),
@@ -50,51 +86,66 @@ impl Bundle {
         let mut app_extensions = Vec::new();
         for dir_name in ["PlugIns", "Extensions"] {
             let extensions_dir = bundle_path.join(dir_name);
+            if is_symlink_or_reparse(&extensions_dir) {
+                bail!(SideloadError::InvalidBundle(format!(
+                    "Symlink detected in {dir_name} directory"
+                )));
+            }
             if isideload_vfs::fs::metadata(&extensions_dir).is_err() {
                 continue;
             }
-            app_extensions.extend(
-                isideload_vfs::fs::read_dir(&extensions_dir)
-                    .context(SideloadError::InvalidBundle(format!(
-                        "Failed to read {dir_name} directory"
-                    )))?
-                    .filter_map(|entry| entry.ok())
-                    .filter(|entry| {
-                        entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false)
-                            && isideload_vfs::fs::metadata(entry.path().join("Info.plist"))
-                                .is_ok()
-                    })
-                    .filter_map(|entry| Bundle::new(entry.path()).ok()),
-            );
+            let entries = isideload_vfs::fs::read_dir(&extensions_dir).context(
+                SideloadError::InvalidBundle(format!("Failed to read {dir_name} directory")),
+            )?;
+            for entry in entries {
+                let entry = entry?;
+                let child = entry.path();
+                if is_symlink_or_reparse(&child) {
+                    bail!(SideloadError::InvalidBundle(
+                        "Symlinked app extension is not allowed".to_string(),
+                    ));
+                }
+                if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false)
+                    && isideload_vfs::fs::metadata(child.join("Info.plist")).is_ok()
+                {
+                    app_extensions.push(Bundle::new_with_depth(child, depth + 1)?);
+                }
+            }
         }
 
         // Load frameworks from Frameworks directory
         let frameworks_dir = bundle_path.join("Frameworks");
-        let frameworks = if isideload_vfs::fs::metadata(&frameworks_dir).is_ok() {
-            isideload_vfs::fs::read_dir(&frameworks_dir)
-                .context(SideloadError::InvalidBundle(
-                    "Failed to read Frameworks directory".to_string(),
-                ))?
-                .filter_map(|entry| entry.ok())
-                .filter(|entry| {
-                    entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false)
-                        && isideload_vfs::fs::metadata(entry.path().join("Info.plist")).is_ok()
-                })
-                .filter_map(|entry| Bundle::new(entry.path()).ok())
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        // Find all .dylib files in the bundle directory (recursive)
-        let libraries = find_dylibs(&bundle_path, &bundle_path)?;
+        if is_symlink_or_reparse(&frameworks_dir) {
+            bail!(SideloadError::InvalidBundle(
+                "Symlink detected in Frameworks directory".to_string(),
+            ));
+        }
+        let mut frameworks = Vec::new();
+        if isideload_vfs::fs::metadata(&frameworks_dir).is_ok() {
+            let entries = isideload_vfs::fs::read_dir(&frameworks_dir).context(
+                SideloadError::InvalidBundle("Failed to read Frameworks directory".to_string()),
+            )?;
+            for entry in entries {
+                let entry = entry?;
+                let child = entry.path();
+                if is_symlink_or_reparse(&child) {
+                    bail!(SideloadError::InvalidBundle(
+                        "Symlinked framework is not allowed".to_string(),
+                    ));
+                }
+                if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false)
+                    && isideload_vfs::fs::metadata(child.join("Info.plist")).is_ok()
+                {
+                    frameworks.push(Bundle::new_with_depth(child, depth + 1)?);
+                }
+            }
+        }
 
         Ok(Bundle {
             app_info,
             bundle_dir: bundle_path,
             app_extensions,
             frameworks,
-            _libraries: libraries,
         })
     }
 
@@ -106,9 +157,16 @@ impl Bundle {
             for task in bg_tasks.iter_mut() {
                 if let Value::String(task_id) = task
                     && let Some(old_bundle_id) = &old_id
-                        && task_id.contains(old_bundle_id) {
-                            *task_id = task_id.replace(old_bundle_id, id);
-                        }
+                {
+                    if task_id == old_bundle_id {
+                        *task_id = id.to_string();
+                    } else if let Some(suffix) = task_id
+                        .strip_prefix(old_bundle_id.as_str())
+                        .filter(|s| s.starts_with('.'))
+                    {
+                        *task_id = format!("{id}{suffix}");
+                    }
+                }
             }
         }
 
@@ -148,37 +206,13 @@ impl Bundle {
 
     pub fn write_info(&self) -> Result<(), Report> {
         let info_plist_path = self.bundle_dir.join("Info.plist");
-        // plist::to_file_binary(&info_plist_path, &self.app_info).context(
-        //     SideloadError::InvalidBundle("Failed to write Info.plist".to_string()),
-        // )?;
         let mut file = File::create(&info_plist_path).context(SideloadError::InvalidBundle(
             "Failed to write Info.plist".to_string(),
         ))?;
         to_writer_binary(BufWriter::new(&mut file), &self.app_info).context(
             SideloadError::InvalidBundle("Failed to create Info.plist writer".to_string()),
         )?;
-
-        file.sync_all().context(SideloadError::InvalidBundle(
-            "Failed to sync Info.plist".to_string(),
-        ))?;
         Ok(())
-    }
-
-    fn from_dylib_path(dylib_path: PathBuf) -> Self {
-        Self {
-            app_info: Dictionary::new(),
-            bundle_dir: dylib_path,
-            app_extensions: Vec::new(),
-            frameworks: Vec::new(),
-            _libraries: Vec::new(),
-        }
-    }
-
-    fn collect_dylib_bundles(&self) -> Vec<Bundle> {
-        self._libraries
-            .iter()
-            .map(|relative| Self::from_dylib_path(self.bundle_dir.join(relative)))
-            .collect()
     }
 
     fn collect_nested_bundles_into(&self, bundles: &mut Vec<Bundle>) {
@@ -196,7 +230,6 @@ impl Bundle {
     pub fn collect_nested_bundles(&self) -> Vec<Bundle> {
         let mut bundles = Vec::new();
         self.collect_nested_bundles_into(&mut bundles);
-        bundles.extend(self.collect_dylib_bundles());
         bundles
     }
 
@@ -217,48 +250,57 @@ fn assert_bundle(condition: bool, msg: &str) -> Result<(), Report> {
     }
 }
 
-fn find_dylibs(dir: &Path, bundle_root: &Path) -> Result<Vec<String>, Report> {
-    let mut libraries = Vec::new();
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
 
-    fn collect_dylibs(
-        dir: &Path,
-        bundle_root: &Path,
-        libraries: &mut Vec<String>,
-    ) -> Result<(), Report> {
-        let entries = isideload_vfs::fs::read_dir(dir).context(SideloadError::InvalidBundle(
-            format!("Failed to read directory {}", dir.display()),
-        ))?;
-
-        for entry in entries {
-            let entry = entry.context(SideloadError::InvalidBundle(
-                "Failed to read directory entry".to_string(),
-            ))?;
-
-            let path = entry.path();
-            let file_type = isideload_vfs::fs::metadata(&path)
-                .map(|m| m.file_type())
-                .context(SideloadError::InvalidBundle(
-                    "Failed to get file type".to_string(),
-                ))?;
-
-            if file_type.is_file() {
-                if let Some(name) = path.file_name().and_then(|n| n.to_str())
-                    && name.ends_with(".dylib")
-                {
-                    // Get relative path from bundle root
-                    if let Ok(relative_path) = path.strip_prefix(bundle_root)
-                        && let Some(relative_str) = relative_path.to_str()
-                    {
-                        libraries.push(relative_str.to_string());
-                    }
-                }
-            } else if file_type.is_dir() {
-                collect_dylibs(&path, bundle_root, libraries)?;
-            }
-        }
-        Ok(())
+    #[test]
+    fn k11_bundle_bgtask_rewrite_is_prefix_anchored_and_not_substring_corrupted() {
+        let mut info = Dictionary::new();
+        info.insert("CFBundleIdentifier".into(), Value::String("com.app".into()));
+        info.insert(
+            "BGTaskSchedulerPermittedIdentifiers".into(),
+            Value::Array(vec![
+                Value::String("com.apple.background".into()),
+                Value::String("com.app.sync".into()),
+                Value::String("com.app".into()),
+            ]),
+        );
+        let mut b = Bundle {
+            app_info: info,
+            bundle_dir: PathBuf::from("App.app"),
+            app_extensions: Vec::new(),
+            frameworks: Vec::new(),
+        };
+        b.set_bundle_identifier("com.app.TEAM1");
+        let tasks = b
+            .app_info
+            .get("BGTaskSchedulerPermittedIdentifiers")
+            .and_then(|v| v.as_array())
+            .unwrap();
+        assert_eq!(tasks[0].as_string(), Some("com.apple.background"));
+        assert_eq!(tasks[1].as_string(), Some("com.app.TEAM1.sync"));
+        assert_eq!(tasks[2].as_string(), Some("com.app.TEAM1"));
     }
 
-    collect_dylibs(dir, bundle_root, &mut libraries)?;
-    Ok(libraries)
+    #[test]
+    fn c5_p8_bundle_rejects_excessive_nesting() {
+        let root = std::env::temp_dir().join(format!("sf-bundle-p8-{}", uuid::Uuid::new_v4()));
+        let mut cur = root.clone();
+        let info_xml = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?><!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\"><plist version=\"1.0\"><dict><key>CFBundleIdentifier</key><string>com.example.deep</string><key>CFBundleExecutable</key><string>App</string></dict></plist>";
+        for level in 0..12 {
+            std::fs::create_dir_all(&cur).unwrap();
+            std::fs::write(cur.join("Info.plist"), info_xml).unwrap();
+            cur = cur.join("Frameworks").join(format!("Nested{level}.framework"));
+        }
+        std::fs::create_dir_all(&cur).unwrap();
+        std::fs::write(cur.join("Info.plist"), info_xml).unwrap();
+
+        let res = Bundle::new(root.clone());
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            res.is_err(),
+            "Bundle::new must reject excessively nested sub-bundles"
+        );
+    }
 }

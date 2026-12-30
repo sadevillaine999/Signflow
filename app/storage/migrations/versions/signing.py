@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import sqlalchemy as sa
 from alembic import op
 
@@ -5,7 +7,7 @@ revision = "002"
 down_revision = "001"
 
 
-def upgrade():
+def upgrade() -> None:
     op.create_table(
         "signing_assets",
         sa.Column("id", sa.Integer, primary_key=True),

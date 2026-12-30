@@ -76,17 +76,20 @@ impl RemoteV3AnisetteProvider {
     fn build_reqwest_client(
         websocket_proxy: Option<String>,
     ) -> Result<reqwest_middleware::ClientWithMiddleware, Report> {
+        let builder = ClientBuilder::new();
+        #[cfg(not(feature = "wasm"))]
+        let builder = builder
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(30));
+        let client = builder.build()?;
+
         if let Some(websocket_proxy) = websocket_proxy {
             use crate::auth::middleware::WasmProxyMiddleware;
-
-            let client = ClientBuilder::new().build()?;
 
             Ok(MwClientBuilder::new(client)
                 .with(WasmProxyMiddleware::new(websocket_proxy))
                 .build())
         } else {
-            let client = ClientBuilder::new().build()?;
-
             Ok(MwClientBuilder::new(client).build())
         }
     }
@@ -189,17 +192,48 @@ impl RemoteV3AnisetteProvider {
             body["md_lu"] = serde_json::Value::String(hex::encode(state.get_md_lu()));
         }
 
-        let headers = self
+        let resp = self
             .client
             .post(format!("{}/v3/get_headers", self.url))
             .header(CONTENT_TYPE, "application/json")
             .body(body.to_string())
             .send()
-            .await?
-            .error_for_status()?
-            .json::<AnisetteHeaders>()
             .await?;
-
+        let status = resp.status();
+        let body_text = resp.text().await?;
+        if let Ok(headers) = serde_json::from_str::<AnisetteHeaders>(&body_text) {
+            return match headers {
+                AnisetteHeaders::Headers {
+                    machine_id,
+                    one_time_password,
+                    routing_info,
+                } => {
+                    if !status.is_success() {
+                        bail!("Anisette server returned HTTP {status} with headers payload");
+                    }
+                    Ok(AnisetteDataResponse::Data(AnisetteData {
+                        machine_id,
+                        one_time_password,
+                        routing_info,
+                        _device_description: client_info.client_info.clone(),
+                        device_unique_identifier: state.get_device_id(),
+                        _local_user_id: hex::encode(state.get_md_lu()),
+                        generated_at: SystemTime::now(),
+                    }))
+                }
+                AnisetteHeaders::GetHeadersError { message } => {
+                    if message.contains("-45061") {
+                        warn!("Server says anisette not provisioned");
+                        return Ok(AnisetteDataResponse::IncorrectlyProvisioned);
+                    }
+                    Err(report!("Failed to get anisette headers").attach(message))
+                }
+            };
+        }
+        if !status.is_success() {
+            bail!("Anisette server returned HTTP {status}: {body_text}");
+        }
+        let headers: AnisetteHeaders = serde_json::from_str(&body_text)?;
         match headers {
             AnisetteHeaders::Headers {
                 machine_id,
@@ -256,7 +290,7 @@ impl RemoteV3AnisetteProvider {
         }
         let buf = Vec::new();
         let mut writer = std::io::BufWriter::new(buf);
-        plist::to_writer_xml(&mut writer, &state)?;
+        plist::to_writer_binary(&mut writer, &state)?;
         self.storage
             .store_data(ANISETTE_STATE_KEY, &writer.into_inner()?)?;
 
@@ -319,114 +353,130 @@ impl RemoteV3AnisetteProvider {
 
         debug!("Connected to provisioning socket");
 
-        loop {
-            let Some(msg) = ws.next().await else { continue };
-            let msg = msg?;
+        const MAX_PROVISION_STEPS: usize = 16;
+        let run_loop = async {
+            for _step in 0..MAX_PROVISION_STEPS {
+                let Some(msg) = ws.next().await else {
+                    bail!("Provisioning socket closed unexpectedly");
+                };
+                let msg = msg?;
 
-            let text = match msg {
-                WsMessage::Close => bail!("Provisioning socket closed unexpectedly"),
-                WsMessage::Text(t) => t,
-            };
+                let text = match msg {
+                    WsMessage::Close => bail!("Provisioning socket closed unexpectedly"),
+                    WsMessage::Text(t) => t,
+                };
 
-            debug!("Received provisioning message: {}", text);
-            let provision_msg: ProvisioningMessage = serde_json::from_str(&text)?;
+                debug!("Received provisioning message: {}", text);
+                let provision_msg: ProvisioningMessage = serde_json::from_str(&text)?;
 
-            match provision_msg {
-                ProvisioningMessage::GiveIdentifier => {
-                    ws.send_text(
-                        serde_json::json!({
-                            "identifier": BASE64_STANDARD.encode(state.keychain_identifier),
-                        })
-                        .to_string(),
-                    )
-                    .await
-                    .context("Failed to send identifier")?;
-                }
-                ProvisioningMessage::GiveStartProvisioningData => {
-                    let body = plist!(dict {
-                        "Header": {},
-                        "Request": {}
-                    });
-
-                    let response = gs
-                        .plist_request(
-                            &start_provisioning,
-                            &body,
-                            Some(Self::provisioning_headers(state).await?),
-                            None,
+                match provision_msg {
+                    ProvisioningMessage::GiveIdentifier => {
+                        ws.send_text(
+                            serde_json::json!({
+                                "identifier": BASE64_STANDARD.encode(state.keychain_identifier),
+                            })
+                            .to_string(),
                         )
                         .await
-                        .context("Failed to send start provisioning request")?;
+                        .context("Failed to send identifier")?;
+                    }
+                    ProvisioningMessage::GiveStartProvisioningData => {
+                        let body = plist!(dict {
+                            "Header": {},
+                            "Request": {}
+                        });
 
-                    let spim = response
-                        .get_str("spim")
-                        .context("Start provisioning response missing spim")?;
+                        let response = gs
+                            .plist_request(
+                                &start_provisioning,
+                                &body,
+                                Some(Self::provisioning_headers(state).await?),
+                                None,
+                            )
+                            .await
+                            .context("Failed to send start provisioning request")?;
 
-                    ws.send_text(
-                        serde_json::json!({
-                            "spim": spim,
-                        })
-                        .to_string(),
-                    )
-                    .await
-                    .context("Failed to send start provisioning data")?;
-                }
-                ProvisioningMessage::GiveEndProvisioningData { cpim } => {
-                    let body = plist!(dict {
-                        "Header": {},
-                        "Request": {
-                            "cpim": cpim,
-                        }
-                    });
+                        let spim = response
+                            .get_str("spim")
+                            .context("Start provisioning response missing spim")?;
 
-                    let response = gs
-                        .plist_request(
-                            &end_provisioning,
-                            &body,
-                            Some(Self::provisioning_headers(state).await?),
-                            None,
+                        ws.send_text(
+                            serde_json::json!({
+                                "spim": spim,
+                            })
+                            .to_string(),
                         )
                         .await
-                        .context("Failed to send end provisioning request")?;
+                        .context("Failed to send start provisioning data")?;
+                    }
+                    ProvisioningMessage::GiveEndProvisioningData { cpim } => {
+                        let body = plist!(dict {
+                            "Header": {},
+                            "Request": {
+                                "cpim": cpim,
+                            }
+                        });
 
-                    ws.send_text(
-                        serde_json::json!({
-                            "ptm": response
-                                .get_str("ptm")
-                                .context("End provisioning response missing ptm")?,
-                            "tk": response
-                                .get_str("tk")
-                                .context("End provisioning response missing tk")?,
-                        })
-                        .to_string(),
-                    )
-                    .await
-                    .context("Failed to send start provisioning data")?;
-                }
-                ProvisioningMessage::ProvisioningSuccess { adi_pb } => {
-                    state.adi_pb = Some(BASE64_STANDARD.decode(adi_pb)?);
-                    ws.close().await?;
-                    info!("Provisioning successful");
-                    break;
-                }
-                ProvisioningMessage::Timeout => bail!("Anisette provisioning timed out"),
-                ProvisioningMessage::InvalidIdentifier => {
-                    bail!("Anisette provisioning failed: invalid identifier")
-                }
-                ProvisioningMessage::StartProvisioningError { message } => {
-                    return Err(
-                        report!("Anisette provisioning failed: start provisioning error")
-                            .attach(message),
-                    );
-                }
-                ProvisioningMessage::EndProvisioningError { message } => {
-                    return Err(
-                        report!("Anisette provisioning failed: end provisioning error")
-                            .attach(message),
-                    );
+                        let response = gs
+                            .plist_request(
+                                &end_provisioning,
+                                &body,
+                                Some(Self::provisioning_headers(state).await?),
+                                None,
+                            )
+                            .await
+                            .context("Failed to send end provisioning request")?;
+
+                        ws.send_text(
+                            serde_json::json!({
+                                "ptm": response
+                                    .get_str("ptm")
+                                    .context("End provisioning response missing ptm")?,
+                                "tk": response
+                                    .get_str("tk")
+                                    .context("End provisioning response missing tk")?,
+                            })
+                            .to_string(),
+                        )
+                        .await
+                        .context("Failed to send start provisioning data")?;
+                    }
+                    ProvisioningMessage::ProvisioningSuccess { adi_pb } => {
+                        state.adi_pb = Some(BASE64_STANDARD.decode(adi_pb)?);
+                        let _ = ws.close().await;
+                        info!("Provisioning successful");
+                        return Ok(());
+                    }
+                    ProvisioningMessage::Timeout => bail!("Anisette provisioning timed out"),
+                    ProvisioningMessage::InvalidIdentifier => {
+                        bail!("Anisette provisioning failed: invalid identifier")
+                    }
+                    ProvisioningMessage::StartProvisioningError { message } => {
+                        return Err(
+                            report!("Anisette provisioning failed: start provisioning error")
+                                .attach(message),
+                        );
+                    }
+                    ProvisioningMessage::EndProvisioningError { message } => {
+                        return Err(
+                            report!("Anisette provisioning failed: end provisioning error")
+                                .attach(message),
+                        );
+                    }
                 }
             }
+            bail!("Anisette provisioning exceeded maximum step count")
+        };
+
+        #[cfg(not(feature = "wasm"))]
+        {
+            use tokio::time::{Duration, timeout};
+            timeout(Duration::from_secs(90), run_loop)
+                .await
+                .map_err(|_| report!("Anisette provisioning overall deadline exceeded"))??;
         }
+        #[cfg(feature = "wasm")]
+        run_loop.await?;
 
         Ok(())
     }
@@ -459,4 +509,53 @@ enum AnisetteHeaders {
         #[serde(rename = "X-Apple-I-MD-RINFO")]
         routing_info: String,
     },
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+    use crate::util::storage::InMemoryStorage;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    #[tokio::test]
+    async fn k13_anisette_http_500_45061_triggers_incorrectly_provisioned() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if stream.read(&mut buf).await.is_ok() {
+                        let body = r#"{"result":"GetHeadersError","message":"-45061"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let mut provider = RemoteV3AnisetteProvider::new(
+            &format!("http://{addr}"),
+            Box::new(InMemoryStorage::new()),
+            "0".into(),
+        )
+        .unwrap();
+        let mut state = AnisetteState::new();
+        state.adi_pb = Some(vec![1, 2, 3, 4]);
+        provider.state = Some(state);
+
+        let res = provider
+            .get_anisette_data()
+            .await
+            .expect("HTTP 500 with -45061 GetHeadersError must parse cleanly");
+        assert!(matches!(res, AnisetteDataResponse::IncorrectlyProvisioned));
+        srv.abort();
+    }
 }

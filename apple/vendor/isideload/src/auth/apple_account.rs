@@ -18,12 +18,13 @@ use cbc::cipher::{BlockModeDecrypt, KeyIvInit};
 use hmac::{Hmac, Mac};
 use plist::Dictionary;
 use plist_macro::plist;
-use reqwest::header::{HeaderMap, HeaderValue};
 use rootcause::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use srp::{ClientVerifier, groups::G2048};
 use tracing::{debug, info, warn};
+
+const MAX_PBKDF2_ITERS: u32 = 2_000_000;
 
 pub struct AppleAccount {
     pub email: String,
@@ -342,7 +343,7 @@ impl AppleAccount {
         let gs_service_url = self.grandslam_client.get_url("gsService")?;
         debug!("GrandSlam service URL: {}", gs_service_url);
 
-        let cpd = anisette_data.get_client_provided_data();
+        let mut cpd = anisette_data.get_client_provided_data();
 
         let srp_client = srp::Client::<G2048, Sha256>::new_with_options(false);
         let a: Vec<u8> = (0..32).map(|_| rand::random::<u8>()).collect();
@@ -359,9 +360,9 @@ impl AppleAccount {
                 .resync(&sim)
                 .await
                 .context("Anisette resync failed")?;
-            let fresh_cpd = fresh_anisette.get_client_provided_data();
+            cpd = fresh_anisette.get_client_provided_data();
             raw_response = self
-                .send_init_request(&gs_service_url, &fresh_cpd, &a_pub)
+                .send_init_request(&gs_service_url, &cpd, &a_pub)
                 .await
                 .context("Failed to send resynced init request")?;
         }
@@ -396,6 +397,11 @@ impl AppleAccount {
             bail!("Unsupported SRP protocol selected: {}", selected_protocol);
         }
 
+        let iters = u32::try_from(iters).context("Invalid PBKDF2 iteration count")?;
+        if iters == 0 || iters > MAX_PBKDF2_ITERS {
+            bail!("PBKDF2 iteration count out of safe bounds: {}", iters);
+        }
+
         let hashed_password = Sha256::digest(password.as_bytes());
 
         let password_hash = if selected_protocol == "s2k_fo" {
@@ -404,9 +410,25 @@ impl AppleAccount {
             hashed_password.to_vec()
         };
 
-        let mut password_buf = [0u8; 32];
-        pbkdf2::pbkdf2::<hmac::Hmac<Sha256>>(&password_hash, salt, iters as u32, &mut password_buf)
-            .context("Failed to derive password using PBKDF2")?;
+        #[cfg(not(feature = "wasm"))]
+        let password_buf = {
+            let salt_owned = salt.to_vec();
+            tokio::task::spawn_blocking(move || {
+                let mut buf = [0u8; 32];
+                pbkdf2::pbkdf2::<hmac::Hmac<Sha256>>(&password_hash, &salt_owned, iters, &mut buf)
+                    .context("Failed to derive password using PBKDF2")?;
+                Ok::<_, Report>(buf)
+            })
+            .await
+            .context("PBKDF2 worker task failed")??
+        };
+        #[cfg(feature = "wasm")]
+        let password_buf = {
+            let mut buf = [0u8; 32];
+            pbkdf2::pbkdf2::<hmac::Hmac<Sha256>>(&password_hash, salt, iters, &mut buf)
+                .context("Failed to derive password using PBKDF2")?;
+            buf
+        };
 
         let verifier = srp_client
             .process_reply(&a, self.email.as_bytes(), &password_buf, salt, b_pub)
@@ -427,15 +449,12 @@ impl AppleAccount {
 
         debug!("Sending proof login request");
 
-        let mut close_headers = HeaderMap::new();
-        close_headers.insert("Connection", HeaderValue::from_static("close"));
-
         let response2 = self
             .grandslam_client
             .plist_request(
                 &gs_service_url,
                 &req2,
-                Some(close_headers),
+                None,
                 self.err_429_retries,
             )
             .await
@@ -595,17 +614,26 @@ impl AppleAccount {
             .get_dict(&app)
             .context("Failed to get app token string")?;
 
+        let duration = u64::try_from(
+            app_token
+                .get_signed_integer("duration")
+                .context("Failed to get app token duration")?,
+        )
+        .context("Invalid negative app token duration")?;
+        let expiry = u64::try_from(
+            app_token
+                .get_signed_integer("expiry")
+                .context("Failed to get app token expiry")?,
+        )
+        .context("Invalid negative app token expiry")?;
+
         let app_token = AppToken {
             token: app_token
                 .get_str("token")
                 .context("Failed to get app token string")?
                 .to_string(),
-            duration: app_token
-                .get_signed_integer("duration")
-                .context("Failed to get app token duration")? as u64,
-            expiry: app_token
-                .get_signed_integer("expiry")
-                .context("Failed to get app token expiry")? as u64,
+            duration,
+            expiry,
         };
 
         info!("Successfully retrieved app token for {}", app);
@@ -731,14 +759,47 @@ fn censor_email(email: &str) -> String {
     if std::env::var("DEBUG_SENSITIVE").is_ok() {
         return email.to_string();
     }
-    if let Some(at_pos) = email.find('@') {
-        let (local, domain) = email.split_at(at_pos);
-        if local.len() <= 2 {
-            format!("{}***{}", &local[0..1], domain)
-        } else {
-            format!("{}***{}{}", &local[0..1], &local[local.len() - 1..], domain)
+    if let Some((local, domain)) = email.split_once('@') {
+        let mut chars = local.chars();
+        match (chars.next(), chars.next_back()) {
+            (None, _) => format!("***@{domain}"),
+            (Some(first), None) => format!("{first}***@{domain}"),
+            (Some(first), Some(_)) if local.chars().count() == 2 => format!("{first}***@{domain}"),
+            (Some(first), Some(last)) => format!("{first}***{last}@{domain}"),
         }
     } else {
         "***".to_string()
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::censor_email;
+
+    #[test]
+    fn censor_email_handles_empty_local_and_multibyte_utf8_without_panicking() {
+        for input in [
+            "@x.com",
+            "миша@example.com",
+            "я@x.com",
+            "a@x.com",
+            "ab@x.com",
+            "alice@example.com",
+            "no-at-sign",
+            "",
+        ] {
+            let masked = censor_email(input);
+            assert!(!masked.is_empty(), "masked email must be non-empty for {input:?}");
+            if std::env::var_os("DEBUG_SENSITIVE").is_none() && input.contains('@') {
+                assert!(
+                    masked.contains("***"),
+                    "masked email {masked:?} must redact {input:?}"
+                );
+                assert!(
+                    masked.ends_with(input.split_once('@').unwrap().1),
+                    "masked email {masked:?} should preserve domain of {input:?}"
+                );
+            }
+        }
     }
 }

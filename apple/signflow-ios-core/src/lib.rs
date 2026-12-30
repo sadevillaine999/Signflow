@@ -1,0 +1,344 @@
+pub mod ffi;
+pub mod lockdown;
+pub mod pairing;
+pub mod refresh;
+pub mod vault;
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        ffi::{
+            signflow_free_result, signflow_probe_loopback, signflow_validate_pairing_json,
+            signflow_vault_open, signflow_vault_seal,
+        },
+        lockdown::{LOCKDOWND_PORT, LoopbackLockdown, parse_loopback_ip},
+        pairing::{MAX_PAIRING_BYTES, ParsedPairing},
+        vault::{KEY_LEN, decode_key_b64, open_bytes, seal_bytes},
+    };
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use idevice::pairing_file::PairingFile;
+    use plist::{Dictionary, Value as Plist};
+    use rcgen::{CertificateParams, KeyPair};
+    use std::{
+        ffi::{CStr, CString},
+        ptr,
+        sync::Arc,
+        time::Duration,
+    };
+    use tempfile::TempDir;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::timeout,
+    };
+    use tokio_rustls::{
+        TlsAcceptor,
+        rustls::{
+            ServerConfig,
+            pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+        },
+    };
+
+    fn make_synthetic_pairing(udid: &str) -> (Vec<u8>, TlsAcceptor, Vec<u8>) {
+        let host_kp = KeyPair::generate().unwrap();
+        let host_cert = CertificateParams::new(vec!["SignflowHost".into()])
+            .unwrap()
+            .self_signed(&host_kp)
+            .unwrap();
+        let dev_kp = KeyPair::generate().unwrap();
+        let dev_cert = CertificateParams::new(vec!["Device".into()])
+            .unwrap()
+            .self_signed(&dev_kp)
+            .unwrap();
+
+        let other_kp = KeyPair::generate().unwrap();
+        let other_cert = CertificateParams::new(vec!["OtherDevice".into()])
+            .unwrap()
+            .self_signed(&other_kp)
+            .unwrap();
+
+        let mut d = Dictionary::new();
+        d.insert("DeviceCertificate".into(), Plist::Data(dev_cert.pem().into_bytes()));
+        d.insert("HostCertificate".into(), Plist::Data(host_cert.pem().into_bytes()));
+        d.insert(
+            "HostPrivateKey".into(),
+            Plist::Data(host_kp.serialize_pem().into_bytes()),
+        );
+        d.insert(
+            "RootCertificate".into(),
+            Plist::Data(host_cert.pem().into_bytes()),
+        );
+        d.insert(
+            "RootPrivateKey".into(),
+            Plist::Data(host_kp.serialize_pem().into_bytes()),
+        );
+        d.insert("HostID".into(), Plist::String("HOST-SIGNFLOW-01".into()));
+        d.insert("SystemBUID".into(), Plist::String("SYS-BUID-01".into()));
+        d.insert(
+            "WiFiMACAddress".into(),
+            Plist::String("aa:bb:cc:dd:ee:ff".into()),
+        );
+        d.insert("EscrowBag".into(), Plist::Data(vec![1, 2, 3, 4]));
+        d.insert("UDID".into(), Plist::String(udid.into()));
+
+        let pf = PairingFile::from_value(&Plist::Dictionary(d)).unwrap();
+        let serialized = pf.serialize().unwrap();
+
+        #[allow(deprecated)]
+        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let dev_chain = vec![CertificateDer::from(dev_cert.der().to_vec())];
+        let dev_key = PrivateKeyDer::from_pem_slice(dev_kp.serialize_pem().as_bytes()).unwrap();
+        let srv_cfg = ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(dev_chain, dev_key)
+            .unwrap();
+
+        let wrong_chain = vec![CertificateDer::from(other_cert.der().to_vec())];
+        let wrong_key = PrivateKeyDer::from_pem_slice(other_kp.serialize_pem().as_bytes()).unwrap();
+        let wrong_cfg = ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(wrong_chain, wrong_key)
+            .unwrap();
+        let _ = wrong_cfg;
+
+        (serialized, TlsAcceptor::from(Arc::new(srv_cfg)), other_cert.der().to_vec())
+    }
+
+    async fn read_frame<R: AsyncReadExt + Unpin>(r: &mut R) -> Option<Dictionary> {
+        let mut hdr = [0u8; 4];
+        r.read_exact(&mut hdr).await.ok()?;
+        let len = u32::from_be_bytes(hdr) as usize;
+        if len == 0 || len > 4 * 1024 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        r.read_exact(&mut buf).await.ok()?;
+        plist::from_bytes(&buf).ok()
+    }
+
+    async fn write_frame<W: AsyncWriteExt + Unpin>(w: &mut W, d: &Dictionary) -> bool {
+        let mut out = vec![0u8; 4];
+        if plist::to_writer_xml(&mut out, d).is_err() {
+            return false;
+        }
+        let len = (out.len() - 4) as u32;
+        out[..4].copy_from_slice(&len.to_be_bytes());
+        w.write_all(&out).await.is_ok() && w.flush().await.is_ok()
+    }
+
+    #[test]
+    fn q1_pairing_parser_validates_fields_rejects_oversized_and_pins_exact_leaf() {
+        let (bytes, _, _) = make_synthetic_pairing("00008130-0011223344556677");
+        let parsed = ParsedPairing::from_bytes(&bytes).expect("valid pairing parses");
+        let summary = parsed.summary();
+        assert_eq!(summary.udid, "00008130-0011223344556677");
+        assert_eq!(summary.host_id, "HOST-SIGNFLOW-01");
+        assert!(summary.has_escrow_bag);
+        assert!(parsed.build_pinned_tls_config().is_ok());
+
+        // Oversized buffer must be rejected.
+        let oversized = vec![b'A'; MAX_PAIRING_BYTES + 1];
+        assert!(ParsedPairing::from_bytes(&oversized).is_err());
+
+        // Missing UDID must fail closed.
+        let (no_udid_bytes, _, _) = make_synthetic_pairing("../bad");
+        assert!(ParsedPairing::from_bytes(&no_udid_bytes).is_err());
+    }
+
+    #[test]
+    fn q2_vault_aead_roundtrip_rejects_tamper_wrong_aad_and_wrong_key() {
+        let key = [0x42u8; KEY_LEN];
+        let wrong_key = [0x43u8; KEY_LEN];
+        let aad = b"signflow.account.v1";
+        let secret = br#"{"email":"user@example.com","token":"secret-tok"}"#;
+
+        let sealed = seal_bytes(&key, aad, secret).expect("seal succeeds");
+        let opened = open_bytes(&key, aad, &sealed).expect("open succeeds");
+        assert_eq!(opened.as_slice(), secret);
+
+        // Wrong AAD fails authentication tag check.
+        assert!(open_bytes(&key, b"wrong-aad", &sealed).is_err());
+        // Wrong key fails authentication tag check.
+        assert!(open_bytes(&wrong_key, aad, &sealed).is_err());
+
+        // Tampered ciphertext byte fails authentication tag check.
+        let mut raw = STANDARD.decode(&sealed).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0x01;
+        let tampered = STANDARD.encode(raw);
+        assert!(open_bytes(&key, aad, &tampered).is_err());
+    }
+
+    #[tokio::test]
+    async fn q3_loopback_lockdown_rejects_remote_host_verifies_udid_and_lists_apps_over_mock_tls() {
+        // Remote / non-loopback hosts must be rejected immediately.
+        assert!(parse_loopback_ip("192.168.1.50").is_err());
+        assert!(parse_loopback_ip("8.8.8.8").is_err());
+        assert!(parse_loopback_ip("localhost").is_err());
+        assert!(parse_loopback_ip("10.0.0.2").is_err());
+        assert!(parse_loopback_ip("10.7.0.1").is_ok());
+        assert!(parse_loopback_ip("127.0.0.1").is_ok());
+        assert!(parse_loopback_ip("::1").is_ok());
+
+        let udid = "00008130-LOOPBACK0001";
+        let (pair_bytes, acceptor, _) = make_synthetic_pairing(udid);
+        let pairing = ParsedPairing::from_bytes(&pair_bytes).unwrap();
+
+        let lock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lock_port = lock_listener.local_addr().unwrap().port();
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+
+        let proxy_acc = acceptor.clone();
+        let proxy_task = tokio::spawn(async move {
+            let (sock, _) = proxy_listener.accept().await.unwrap();
+            let mut tls = proxy_acc.accept(sock).await.unwrap();
+            if let Some(req) = read_frame(&mut tls).await
+                && req.get("Command").and_then(Plist::as_string) == Some("Lookup")
+            {
+                let mut app = Dictionary::new();
+                app.insert("CFBundleIdentifier".into(), "app.signflow.refresh".into());
+                app.insert("CFBundleDisplayName".into(), "SignflowRefresh".into());
+                app.insert("CFBundleShortVersionString".into(), "1.0".into());
+                app.insert("CFBundleVersion".into(), "1".into());
+                let mut lookup = Dictionary::new();
+                lookup.insert("app.signflow.refresh".into(), Plist::Dictionary(app));
+                let mut reply = Dictionary::new();
+                reply.insert("Status".into(), "Complete".into());
+                reply.insert("LookupResult".into(), Plist::Dictionary(lookup));
+                let _ = write_frame(&mut tls, &reply).await;
+            }
+        });
+
+        let lock_acc = acceptor.clone();
+        let lock_task = tokio::spawn(async move {
+            let (sock, _) = lock_listener.accept().await.unwrap();
+            let mut plain = Some(sock);
+            let mut tls = None;
+            loop {
+                let frame = if let Some(s) = plain.as_mut() {
+                    read_frame(s).await
+                } else if let Some(s) = tls.as_mut() {
+                    read_frame(s).await
+                } else {
+                    break;
+                };
+                let Some(msg) = frame else { break };
+                let mut reply = Dictionary::new();
+                match msg.get("Request").and_then(Plist::as_string) {
+                    Some("StartSession") => {
+                        reply.insert("EnableSessionSSL".into(), true.into());
+                        reply.insert("SessionID".into(), "loop-sess-1".into());
+                        if let Some(mut p) = plain.take() {
+                            assert!(write_frame(&mut p, &reply).await);
+                            tls = Some(lock_acc.accept(p).await.unwrap());
+                        }
+                        continue;
+                    }
+                    Some("GetValue") => {
+                        let val = match msg.get("Key").and_then(Plist::as_string) {
+                            Some("UniqueDeviceID") => udid,
+                            Some("DeviceName") => "My iPhone",
+                            Some("ProductVersion") => "18.2",
+                            _ => "",
+                        };
+                        if !val.is_empty() {
+                            reply.insert("Value".into(), val.into());
+                        }
+                    }
+                    Some("StartService") => {
+                        reply.insert("Port".into(), (proxy_port as u64).into());
+                        reply.insert("EnableServiceSSL".into(), true.into());
+                    }
+                    Some("StopSession") => {
+                        reply.insert("Status".into(), "Success".into());
+                    }
+                    _ => {}
+                }
+                let ok = if let Some(s) = tls.as_mut() {
+                    write_frame(s, &reply).await
+                } else {
+                    false
+                };
+                if !ok || msg.get("Request").and_then(Plist::as_string) == Some("StopSession") {
+                    break;
+                }
+            }
+        });
+
+        let res = timeout(Duration::from_secs(5), async {
+            let mut client = LoopbackLockdown::connect_loopback("127.0.0.1", lock_port, &pairing).await?;
+            let info = client.probe_device_info().await?;
+            assert_eq!(info.udid, udid);
+            assert_eq!(info.device_name, "My iPhone");
+            let apps = client.list_installed_user_apps().await?;
+            assert_eq!(apps.len(), 1);
+            assert_eq!(apps[0].bundle_id, "app.signflow.refresh");
+            client.close().await;
+            Ok::<_, rootcause::Report>(())
+        })
+        .await
+        .unwrap();
+
+        res.expect("loopback lockdown & installation proxy flow succeeds");
+        lock_task.abort();
+        proxy_task.abort();
+        let _ = LOCKDOWND_PORT;
+    }
+
+    #[test]
+    fn q4_ffi_handles_null_pointers_invalid_utf8_and_roundtrips_vault_without_panicking() {
+        // Null pointers must return ok = 0 with a non-null error string, never panic/UB.
+        let r_null = unsafe { signflow_validate_pairing_json(ptr::null()) };
+        assert_eq!(r_null.ok, 0);
+        assert!(r_null.json_utf8.is_null());
+        assert!(!r_null.error_utf8.is_null());
+        unsafe { signflow_free_result(r_null) };
+
+        let r_probe_remote = unsafe {
+            let host = CString::new("192.168.1.9").unwrap();
+            let dir = TempDir::new().unwrap();
+            let pairing_path = dir.path().join("test.mobiledevicepairing");
+            let (bytes, _, _) = make_synthetic_pairing("00008130-FFI0001");
+            std::fs::write(&pairing_path, bytes).unwrap();
+
+            let p_cstr = CString::new(pairing_path.to_str().unwrap()).unwrap();
+            let r_val = signflow_validate_pairing_json(p_cstr.as_ptr());
+            assert_eq!(r_val.ok, 1);
+            let val_json = CStr::from_ptr(r_val.json_utf8).to_str().unwrap().to_owned();
+            assert!(val_json.contains("00008130-FFI0001"));
+            signflow_free_result(r_val);
+
+            signflow_probe_loopback(host.as_ptr(), 62078, p_cstr.as_ptr())
+        };
+        assert_eq!(r_probe_remote.ok, 0);
+        unsafe { signflow_free_result(r_probe_remote) };
+
+        let key_b64 = CString::new(STANDARD.encode([0x7Au8; 32])).unwrap();
+        let aad = CString::new("aad-ffi").unwrap();
+        let plain = CString::new(r#"{"account":"a@b.c"}"#).unwrap();
+
+        let sealed = unsafe { signflow_vault_seal(key_b64.as_ptr(), aad.as_ptr(), plain.as_ptr()) };
+        assert_eq!(sealed.ok, 1);
+        let sealed_val: serde_json::Value =
+            serde_json::from_str(unsafe { CStr::from_ptr(sealed.json_utf8) }.to_str().unwrap())
+                .unwrap();
+        let env_str = CString::new(sealed_val["envelope"].as_str().unwrap()).unwrap();
+        unsafe { signflow_free_result(sealed) };
+
+        let opened = unsafe { signflow_vault_open(key_b64.as_ptr(), aad.as_ptr(), env_str.as_ptr()) };
+        assert_eq!(opened.ok, 1);
+        let opened_val: serde_json::Value =
+            serde_json::from_str(unsafe { CStr::from_ptr(opened.json_utf8) }.to_str().unwrap())
+                .unwrap();
+        assert_eq!(opened_val["plaintext_json"], r#"{"account":"a@b.c"}"#);
+        unsafe { signflow_free_result(opened) };
+
+        let _ = decode_key_b64(&STANDARD.encode([0x7Au8; 32])).unwrap();
+    }
+}

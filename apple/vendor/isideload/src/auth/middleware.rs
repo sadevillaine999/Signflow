@@ -29,7 +29,9 @@ impl Middleware for WasmProxyMiddleware {
     ) -> reqwest_middleware::Result<reqwest::Response> {
         let original = req.url().to_string();
         let proxied = format!("{}{}", self.proxy_url, urlencoding::encode(&original));
-        *req.url_mut() = proxied.parse().unwrap();
+        *req.url_mut() = proxied
+            .parse()
+            .map_err(reqwest_middleware::Error::middleware)?;
         next.run(req, extensions).await
     }
 }

@@ -33,8 +33,10 @@ where
     D: Deserializer<'de>,
 {
     let s: Data = Deserialize::deserialize(d)?;
-    let s: Vec<u8> = s.into();
-    Ok(s.try_into().unwrap())
+    let bytes: Vec<u8> = s.into();
+    bytes
+        .try_into()
+        .map_err(|v: Vec<u8>| serde::de::Error::invalid_length(v.len(), &"16 bytes"))
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -77,5 +79,54 @@ impl AnisetteState {
 
     pub fn get_device_id(&self) -> String {
         Uuid::from_bytes(self.keychain_identifier).to_string()
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::AnisetteState;
+
+    #[test]
+    fn anisette_state_rejects_malformed_keychain_identifier_without_panic() {
+        let plist_15_bytes = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>keychain_identifier</key>
+    <data>MTIzNDU2Nzg5MDEyMzQ1</data>
+    <key>adi_pb</key>
+    <data>AQID</data>
+</dict>
+</plist>"#;
+        assert!(
+            plist::from_bytes::<AnisetteState>(plist_15_bytes.as_bytes()).is_err(),
+            "15-byte keychain_identifier must return Err rather than panicking"
+        );
+
+        let plist_17_bytes = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>keychain_identifier</key>
+    <data>MTIzNDU2Nzg5MDEyMzQ1Njc=</data>
+</dict>
+</plist>"#;
+        assert!(
+            plist::from_bytes::<AnisetteState>(plist_17_bytes.as_bytes()).is_err(),
+            "17-byte keychain_identifier must return Err"
+        );
+
+        let plist_string_15 = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>keychain_identifier</key>
+    <string>123456789012345</string>
+</dict>
+</plist>"#;
+        assert!(
+            plist::from_bytes::<AnisetteState>(plist_string_15.as_bytes()).is_err(),
+            "15-byte string keychain_identifier must return Err"
+        );
     }
 }

@@ -1464,12 +1464,17 @@ dependencies = [
  "plist",
  "rcgen",
  "rootcause",
+ "rsa",
  "rustls",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "uuid",
  "windows-sys 0.61.2",
+ "x509-cert 0.2.5",
+ "zeroize",
  "zip",
 ]
 
@@ -2752,6 +2757,27 @@ checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
 dependencies = [
  "digest 0.10.7",
  "rand_core 0.6.4",
+]
+
+[[package]]
+name = "signflow-ios-core"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "idevice",
+ "isideload",
+ "plist",
+ "rcgen",
+ "ring",
+ "rootcause",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]

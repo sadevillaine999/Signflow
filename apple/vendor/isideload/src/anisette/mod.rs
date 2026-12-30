@@ -171,6 +171,12 @@ impl AnisetteDataGenerator {
             | AnisetteDataResponse::IncorrectlyProvisioned) => {
                 drop(provider);
                 let mut provider_write = self.provider.write().await;
+                // Double-checked locking: another task may have already provisioned while waiting.
+                if let AnisetteDataResponse::Data(data) =
+                    provider_write.get_anisette_data().await?
+                {
+                    return Ok(data);
+                }
                 provider_write
                     .provision(
                         gs,

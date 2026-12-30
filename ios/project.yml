@@ -1,0 +1,96 @@
+name: SignflowRefresh
+options:
+  bundleIdPrefix: app.signflow
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_BITCODE: "NO"
+    HEADER_SEARCH_PATHS:
+      - "$(SRCROOT)/../apple/signflow-ios-core/include"
+    LIBRARY_SEARCH_PATHS:
+      - "$(SRCROOT)/../apple/target/aarch64-apple-ios/release"
+      - "$(SRCROOT)/../apple/target/aarch64-apple-ios-sim/release"
+
+targets:
+  SignflowRefresh:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: SignflowRefresh
+    info:
+      path: SignflowRefresh/Info.plist
+    entitlements:
+      path: SignflowRefresh/SignflowRefresh.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.signflow.refresh
+        PRODUCT_NAME: SignflowRefresh
+        CODE_SIGN_ENTITLEMENTS: SignflowRefresh/SignflowRefresh.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: SignflowRefresh/SignflowRefresh-Bridging-Header.h
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lsignflow_ios_core"
+          - "-framework"
+          - "Security"
+          - "-framework"
+          - "SystemConfiguration"
+          - "-framework"
+          - "CoreFoundation"
+
+  SignflowRefreshFull:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: SignflowRefresh
+    info:
+      path: SignflowRefresh/Info.plist
+    entitlements:
+      path: SignflowRefresh/SignflowRefresh-Full.entitlements
+    dependencies:
+      - target: SignflowTunnel
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.signflow.refresh.full
+        PRODUCT_NAME: SignflowRefreshFull
+        CODE_SIGN_ENTITLEMENTS: SignflowRefresh/SignflowRefresh-Full.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: SignflowRefresh/SignflowRefresh-Bridging-Header.h
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "SIGNFLOW_EMBEDDED_TUNNEL"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lsignflow_ios_core"
+          - "-framework"
+          - "NetworkExtension"
+          - "-framework"
+          - "Security"
+          - "-framework"
+          - "SystemConfiguration"
+          - "-framework"
+          - "CoreFoundation"
+
+  SignflowTunnel:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: SignflowTunnel
+    info:
+      path: SignflowTunnel/Info.plist
+    entitlements:
+      path: SignflowTunnel/SignflowTunnel.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.signflow.refresh.full.tunnel
+        PRODUCT_NAME: SignflowTunnel
+        CODE_SIGN_ENTITLEMENTS: SignflowTunnel/SignflowTunnel.entitlements
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-framework"
+          - "NetworkExtension"

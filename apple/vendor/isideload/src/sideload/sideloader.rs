@@ -20,7 +20,48 @@ use crate::{
     },
 };
 
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+
+/// RAII wrapper around a signed `.app` bundle directory that cleans up the temporary
+/// extracted staging directory on drop unless explicitly preserved via [`Self::into_path`].
+pub struct SignedApp {
+    bundle_dir: PathBuf,
+    cleanup_dir: Option<PathBuf>,
+}
+
+impl SignedApp {
+    pub fn path(&self) -> &Path {
+        &self.bundle_dir
+    }
+
+    pub fn into_path(mut self) -> PathBuf {
+        self.cleanup_dir = None;
+        std::mem::take(&mut self.bundle_dir)
+    }
+}
+
+impl Deref for SignedApp {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.bundle_dir
+    }
+}
+
+impl AsRef<Path> for SignedApp {
+    fn as_ref(&self) -> &Path {
+        &self.bundle_dir
+    }
+}
+
+impl Drop for SignedApp {
+    fn drop(&mut self) {
+        if let Some(dir) = self.cleanup_dir.take() {
+            let _ = isideload_vfs::fs::remove_dir_all(dir);
+        }
+    }
+}
 
 use apple_codesign_quick::ProvisioningProfile;
 use idevice::provider::IdeviceProvider;
@@ -68,7 +109,9 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
         }
     }
 
-    /// Sign the app at the provided path and return the path to the signed app bundle (in a temp dir). To sign and install, see [`Self::install_app`].
+    /// Sign the app at the provided path and return a RAII [`SignedApp`] guard for the
+    /// signed app bundle (cleaning up any temporary extracted directory on drop). To sign
+    /// and install, see [`Self::install_app`].
     pub async fn sign_app<F, Fut>(
         &mut self,
         app_path: PathBuf,
@@ -76,7 +119,27 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
         // this will be replaced with proper entitlement handling later
         increased_memory_limit: bool,
         progress_callback: Option<F>,
-    ) -> Result<PathBuf, Report>
+    ) -> Result<SignedApp, Report>
+    where
+        F: Fn(f32) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let (bundle_dir, extracted_dir) = self
+            .sign_app_internal(app_path, team, increased_memory_limit, progress_callback)
+            .await?;
+        Ok(SignedApp {
+            bundle_dir,
+            cleanup_dir: extracted_dir,
+        })
+    }
+
+    async fn sign_app_internal<F, Fut>(
+        &mut self,
+        app_path: PathBuf,
+        team: Option<DeveloperTeam>,
+        increased_memory_limit: bool,
+        progress_callback: Option<F>,
+    ) -> Result<(PathBuf, Option<PathBuf>), Report>
     where
         F: Fn(f32) -> Fut,
         Fut: Future<Output = ()>,
@@ -85,11 +148,21 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
             Some(t) => t,
             None => self.get_team().await?,
         };
+        #[cfg(not(feature = "wasm"))]
+        let mut app = tokio::task::spawn_blocking(move || Application::new(app_path))
+            .await
+            .context("Application unpack worker failed")??;
+        #[cfg(feature = "wasm")]
         let mut app = Application::new(app_path)?;
 
         let main_bundle_id = app.main_bundle_id()?;
         let main_app_name = app.main_app_name()?;
-        let main_app_id_str = format!("{}.{}", main_bundle_id, team.team_id);
+        let team_suffix = format!(".{}", team.team_id);
+        let main_app_id_str = if main_bundle_id.ends_with(&team_suffix) {
+            main_bundle_id.clone()
+        } else {
+            format!("{main_bundle_id}{team_suffix}")
+        };
         app.update_bundle_id(&main_bundle_id, &main_app_id_str)?;
 
         let cert_identity = CertificateIdentity::retrieve(
@@ -211,12 +284,31 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
 
         info!("Acquired provisioning profile");
 
-        app.bundle.write_info()?;
-        for ext in app.bundle.app_extensions_mut() {
-            ext.write_info()?;
+        #[cfg(not(feature = "wasm"))]
+        {
+            let bundle = app.bundle.clone();
+            tokio::task::spawn_blocking(move || {
+                bundle.write_info()?;
+                for ext in bundle.app_extensions() {
+                    ext.write_info()?;
+                }
+                for fw in bundle.frameworks() {
+                    fw.write_info()?;
+                }
+                Ok::<_, Report>(())
+            })
+            .await
+            .context("Info.plist write worker failed")??;
         }
-        for ext in app.bundle.frameworks_mut() {
-            ext.write_info()?;
+        #[cfg(feature = "wasm")]
+        {
+            app.bundle.write_info()?;
+            for ext in app.bundle.app_extensions_mut() {
+                ext.write_info()?;
+            }
+            for ext in app.bundle.frameworks_mut() {
+                ext.write_info()?;
+            }
         }
 
         // isideload_vfs::fs::write(
@@ -241,7 +333,8 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
 
         info!("App signed!");
 
-        Ok(app.bundle.bundle_dir.clone())
+        let extracted = app.take_extracted_dir();
+        Ok((app.bundle.bundle_dir.clone(), extracted))
     }
 
     #[cfg(feature = "install")]
@@ -266,35 +359,51 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
             .ensure_device_registered(&team, &device_info.name, &device_info.udid, None)
             .await?;
 
-        let signed_app_path = self
-            .sign_app(
+        let (signed_app_path, extracted_dir) = self
+            .sign_app_internal(
                 app_path,
                 Some(team),
                 increased_memory_limit,
                 progress_callback,
             )
             .await?;
+        let signed_guard = SignedApp {
+            bundle_dir: signed_app_path.clone(),
+            cleanup_dir: if self.delete_app_after_install {
+                Some(extracted_dir.unwrap_or_else(|| signed_app_path.clone()))
+            } else {
+                None
+            },
+        };
 
         info!("Transferring App...");
 
-        let last_logged_progress = std::sync::Arc::new(std::sync::Mutex::new(0));
-        crate::sideload::install::install_app(device_provider, &signed_app_path, |progress| {
-            let mut last_progress = last_logged_progress.lock().unwrap();
-            if progress >= *last_progress + 10 {
-                *last_progress = progress;
-                info!("Installing: {}%", progress);
+        let last_logged_progress = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let install_res = crate::sideload::install::install_app(device_provider, signed_guard.path(), move |progress| {
+            let mut prev = last_logged_progress.load(std::sync::atomic::Ordering::Relaxed);
+            while progress >= prev + 10 {
+                match last_logged_progress.compare_exchange_weak(
+                    prev,
+                    progress,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        info!("Installing: {}%", progress);
+                        break;
+                    }
+                    Err(actual) => prev = actual,
+                }
             }
         })
         .await
-        .context("Failed to install app on device")?;
+        .context("Failed to install app on device");
 
-        if self.delete_app_after_install
-            && let Err(e) = isideload_vfs::fs::remove_dir_all(signed_app_path)
-        {
-            tracing::warn!("Failed to remove temporary signed app file: {}", e);
+        if self.delete_app_after_install {
+            drop(signed_guard);
         }
 
-        Ok(())
+        Ok(install_res?)
     }
 
     /// Get the developer team according to the configured team selection behavior
@@ -339,5 +448,29 @@ impl<C: MaxCertsCallback, E: ExtensionsBehaviorCallback> Sideloader<C, E> {
 
     pub fn get_email(&self) -> &str {
         &self.apple_email
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn c5_p5_signed_app_drop_cleans_temp_dir() {
+        let dir = std::env::temp_dir().join(format!("isideload-{}", uuid::Uuid::new_v4()));
+        let bundle = dir.join("Payload").join("App.app");
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("Info.plist"), b"plist").unwrap();
+
+        let signed = SignedApp {
+            bundle_dir: bundle,
+            cleanup_dir: Some(dir.clone()),
+        };
+        assert!(signed.path().exists());
+        drop(signed);
+        assert!(
+            !dir.exists(),
+            "Dropping SignedApp must permanently clean temporary isideload-* directory"
+        );
     }
 }

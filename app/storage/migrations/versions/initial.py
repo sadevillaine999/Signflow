@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import sqlalchemy as sa
 from alembic import op
 
@@ -5,7 +7,7 @@ revision = "001"
 down_revision = None
 
 
-def upgrade():
+def upgrade() -> None:
     if not sa.inspect(op.get_bind()).has_table("ipa_files"):
         op.create_table(
             "ipa_files",

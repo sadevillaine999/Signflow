@@ -242,11 +242,7 @@ impl AppleAccount {
             return Ok(SmsSendOutcome::StaleNumber(challenge.trusted_phone_numbers));
         }
 
-        bail!(
-            "SMS 2FA request failed with http status {}: {}",
-            status,
-            text
-        );
+        bail!("SMS 2FA request failed with http status {}", status);
     }
 
     pub(crate) fn parse_sms_service_error(text: &str) -> Option<SMSTwoFactorError> {
@@ -275,9 +271,8 @@ impl AppleAccount {
     pub(crate) fn parse_sms_error(text: String, status: u16) -> Result<SMSTwoFactorError, Report> {
         Self::parse_sms_service_error(&text).ok_or_else(|| {
             report!(
-                "SMS 2FA code submission failed with http status {}: {}",
-                status,
-                text
+                "SMS 2FA code submission failed with http status {}",
+                status
             )
         })
     }
@@ -331,9 +326,8 @@ impl AppleAccount {
         }
 
         bail!(
-            "Failed to retrieve trusted phone numbers (status {}): {}",
-            status,
-            text
+            "Failed to retrieve trusted phone numbers (status {})",
+            status
         );
     }
 
@@ -431,8 +425,7 @@ impl AppleAccount {
             .context("Failed to read trusted device 2FA response text")?;
 
         let plist: Dictionary = plist::from_bytes(res.as_bytes())
-            .context("Failed to parse trusted device response plist")
-            .attach_with(|| res.clone())?;
+            .context("Failed to parse trusted device response plist")?;
         let res = plist
             .check_grandslam_error()
             .context("Trusted device 2FA rejected");
