@@ -1854,7 +1854,7 @@ class MainWindow(QMainWindow):
         if (
             isinstance(self.service, Installer)
             and not status.usbmuxd_ready
-            and status.driver_kind == "appleusb_winusb"
+            and status.driver_installed
         ):
             self.service.ensure_usbmux()
             status = self.service.driver_status()

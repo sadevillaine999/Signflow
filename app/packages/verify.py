@@ -30,6 +30,7 @@ from app.packages.archive import (
     MAX_ARCHIVE_ENTRIES,
     _win_long_path,
     is_reparse_point,
+    is_valid_dir_metadata,
     reject_reparse_ancestors,
 )
 from app.packages.limits import file_sha256_digest
@@ -777,7 +778,7 @@ def verify_ipa(path: Path, cert: bytes, profile: bytes) -> None:
                 require(info.orig_filename == info.filename)
                 file_type = stat.S_IFMT(info.external_attr >> 16)
                 if info.is_dir():
-                    require(file_type in (0, stat.S_IFDIR))
+                    require(is_valid_dir_metadata(info))
                 else:
                     require(file_type in (0, stat.S_IFREG))
             names = [info.orig_filename for info in infolist]

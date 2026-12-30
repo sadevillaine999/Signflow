@@ -12,35 +12,95 @@ pub(super) struct Target {
     pub interface: u32,
 }
 
-fn local(ip: Ipv4Addr, interface: u32) -> bool {
-    use windows_sys::Win32::NetworkManagement::IpHelper::{
-        GetBestRoute, MIB_IPFORWARDROW, MIB_IPROUTE_TYPE_DIRECT,
-    };
-    if !ip.is_private() || interface == 0 {
+fn ipv4_in_interface_subnet(ip: Ipv4Addr, iface_addr: Ipv4Addr, iface_mask: Ipv4Addr) -> bool {
+    if !ip.is_private() || !iface_addr.is_private() {
         return false;
     }
-    let mut row = MIB_IPFORWARDROW::default();
-    // SAFETY: `row` is a zero-initialized `MIB_IPFORWARDROW` stack buffer passed to `GetBestRoute`,
-    // and `Anonymous1.dwForwardType` is a plain integer field of the C union.
-    let (status, forward_type) = unsafe {
-        let s = GetBestRoute(u32::from_ne_bytes(ip.octets()), 0, &mut row);
-        (s, row.Anonymous1.dwForwardType)
+    let mask = u32::from(iface_mask);
+    if mask == 0 || mask == u32::MAX || !(!mask).wrapping_add(1).is_power_of_two() {
+        return false;
+    }
+    let ip_u32 = u32::from(ip);
+    let iface_u32 = u32::from(iface_addr);
+    if (ip_u32 & mask) != (iface_u32 & mask) {
+        return false;
+    }
+    if ip == iface_addr {
+        return false;
+    }
+    // Reject network and directed broadcast addresses on this subnet.
+    (ip_u32 & !mask) != 0 && (ip_u32 | mask) != u32::MAX
+}
+
+fn interface_local_ipv4(ip: Ipv4Addr, interface: u32) -> Option<Ipv4Addr> {
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, NO_ERROR};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetIpAddrTable, MIB_IPADDRROW_XP, MIB_IPADDRTABLE,
     };
-    status == 0
-        && row.dwForwardIfIndex == interface
-        && forward_type == MIB_IPROUTE_TYPE_DIRECT as u32
+    if !ip.is_private() || interface == 0 {
+        return None;
+    }
+    let mut size: u32 = 4096;
+    for _ in 0..3 {
+        let words = (size as usize).div_ceil(4).max(1);
+        let mut buf = vec![0u32; words];
+        // SAFETY: `buf` is 4-byte aligned (matching `MIB_IPADDRTABLE`), and `size` equals its byte capacity.
+        let rc = unsafe { GetIpAddrTable(buf.as_mut_ptr().cast::<MIB_IPADDRTABLE>(), &mut size, 0) };
+        if rc == ERROR_INSUFFICIENT_BUFFER {
+            if size == 0 || size > 1_048_576 {
+                return None;
+            }
+            continue;
+        }
+        if rc != NO_ERROR {
+            return None;
+        }
+        let table_ptr = buf.as_ptr().cast::<MIB_IPADDRTABLE>();
+        // SAFETY: `GetIpAddrTable` initialized `dwNumEntries` and contiguous `MIB_IPADDRROW_XP` elements within `size` bytes.
+        let count = usize::try_from(unsafe { (*table_ptr).dwNumEntries }).ok()?;
+        let row_size = std::mem::size_of::<MIB_IPADDRROW_XP>();
+        let header_bytes = std::mem::size_of::<u32>();
+        let total_bytes = (buf.len() * 4).min(size as usize);
+        let max_rows = total_bytes.saturating_sub(header_bytes) / row_size;
+        if count > max_rows {
+            return None;
+        }
+        // SAFETY: Base pointer of `MIB_IPADDRTABLE::table` is 4-byte aligned and bounds-checked against `max_rows`.
+        let rows_slice = unsafe {
+            let first = std::ptr::addr_of!((*table_ptr).table).cast::<MIB_IPADDRROW_XP>();
+            std::slice::from_raw_parts(first, count)
+        };
+        for row in rows_slice {
+            if row.dwIndex != interface {
+                continue;
+            }
+            let iface_addr = Ipv4Addr::from(row.dwAddr.to_ne_bytes());
+            let iface_mask = Ipv4Addr::from(row.dwMask.to_ne_bytes());
+            if ipv4_in_interface_subnet(ip, iface_addr, iface_mask) {
+                return Some(iface_addr);
+            }
+        }
+        return None;
+    }
+    None
+}
+
+fn local(ip: Ipv4Addr, interface: u32) -> bool {
+    interface_local_ipv4(ip, interface).is_some()
 }
 
 impl Target {
     pub async fn connect(&self, port: u16) -> Result<Idevice, Report> {
-        if !local(self.ip, self.interface) {
+        let Some(local_ip) = interface_local_ipv4(self.ip, self.interface) else {
             bail!(DeviceError::RouteDisconnected(
                 "selected device route changed"
             ));
-        }
-        let socket = tokio::net::TcpStream::connect((self.ip, port)).await?;
-        let _ = socket.set_nodelay(true);
-        Ok(Idevice::new(Box::new(socket), LABEL))
+        };
+        let socket = tokio::net::TcpSocket::new_v4()?;
+        socket.bind(SocketAddr::from((local_ip, 0)))?;
+        let stream = socket.connect(SocketAddr::from((self.ip, port))).await?;
+        let _ = stream.set_nodelay(true);
+        Ok(Idevice::new(Box::new(stream), LABEL))
     }
 }
 
@@ -194,6 +254,7 @@ fn lockdown_dirs() -> Vec<std::path::PathBuf> {
     dirs
 }
 
+#[cfg(test)]
 fn select_udid_candidate<'a, I>(
     udid: &str,
     pairs: I,
@@ -204,14 +265,36 @@ where
 {
     for pair in pairs {
         if let Some(matches) = by_mac.get(&pair.wifi_mac_address.to_ascii_lowercase()) {
-            if matches.len() != 1 {
-                return None;
+            let mut sorted = matches.clone();
+            sorted.sort_by_key(|(iface, _)| *iface);
+            if let Some(&(interface, name)) = sorted.first() {
+                return Some((udid.to_owned(), pair, interface, name));
             }
-            let (interface, name) = matches[0];
-            return Some((udid.to_owned(), pair, interface, name));
         }
     }
     None
+}
+
+fn collect_udid_endpoints<'a, I>(
+    udid: &str,
+    pairs: I,
+    by_mac: &HashMap<String, Vec<(u32, &'a str)>>,
+) -> Vec<(String, PairingFile, u32, &'a str)>
+where
+    I: IntoIterator<Item = PairingFile>,
+{
+    let mut out = Vec::new();
+    for pair in pairs {
+        if let Some(matches) = by_mac.get(&pair.wifi_mac_address.to_ascii_lowercase()) {
+            let mut sorted = matches.clone();
+            sorted.sort_by_key(|(iface, _)| *iface);
+            for (interface, name) in sorted {
+                out.push((udid.to_owned(), pair.clone(), interface, name));
+            }
+            break;
+        }
+    }
+    out
 }
 
 pub async fn discover_target(target_udid: Option<&str>) -> Option<Target> {
@@ -241,7 +324,7 @@ pub async fn discover_target(target_udid: Option<&str>) -> Option<Target> {
     if search_dirs.is_empty() {
         return None;
     }
-    let mut candidates = Vec::new();
+    let mut endpoints: Vec<(String, PairingFile, u32, &str)> = Vec::new();
     let mut seen_udids = std::collections::HashSet::new();
 
     if let Some(udid) = target_udid {
@@ -252,9 +335,7 @@ pub async fn discover_target(target_udid: Option<&str>) -> Option<Target> {
                 pairs.push(pair);
             }
         }
-        if let Some(chosen) = select_udid_candidate(udid, pairs, &by_mac) {
-            candidates.push(chosen);
-        }
+        endpoints = collect_udid_endpoints(udid, pairs, &by_mac);
     } else {
         for lockdown_dir in &search_dirs {
             let Ok(mut files) = fs::read_dir(lockdown_dir).await else {
@@ -268,42 +349,102 @@ pub async fn discover_target(target_udid: Option<&str>) -> Option<Target> {
                 let Some(id) = path.file_stem().and_then(|v| v.to_str()) else {
                     continue;
                 };
-                if seen_udids.contains(id) {
+                if !seen_udids.insert(id.to_owned()) {
                     continue;
                 }
                 let Some(pair) = load_candidate_pair(&path, id).await else {
                     continue;
                 };
-                seen_udids.insert(id.to_owned());
                 if let Some(matches) = by_mac.get(&pair.wifi_mac_address.to_ascii_lowercase()) {
-                    if matches.len() != 1 || !candidates.is_empty() {
+                    if !endpoints.is_empty() {
+                        // More than one distinct paired iPhone is visible over Bonjour.
                         return None;
                     }
-                    let (interface, name) = matches[0];
-                    candidates.push((id.to_owned(), pair, interface, name));
+                    let mut sorted = matches.clone();
+                    sorted.sort_by_key(|(iface, _)| *iface);
+                    for (interface, name) in sorted {
+                        endpoints.push((id.to_owned(), pair.clone(), interface, name));
+                    }
                 }
             }
         }
     }
 
-    let (id, pair, interface, name) = candidates.pop()?;
-    let resolved = snapshot(&["-L", name, SERVICE, "local."]).await?;
-    let host = host_name(&resolved, interface)?;
-    let addresses = snapshot(&["-G", "v4", host]).await?;
-    let mut ips = rows(&addresses)
-        .filter(|(i, _)| *i == interface)
-        .filter_map(|(_, s)| s.parse::<Ipv4Addr>().ok())
-        .filter(|ip| local(*ip, interface));
-    let ip = ips.next()?;
-    if ips.next().is_some() {
-        return None;
+    for (id, pair, interface, name) in endpoints {
+        let Some(resolved) = snapshot(&["-L", name, SERVICE, "local."]).await else {
+            continue;
+        };
+        let Some(host) = host_name(&resolved, interface) else {
+            continue;
+        };
+        let Some(addresses) = snapshot(&["-G", "v4", host]).await else {
+            continue;
+        };
+        let mut ips = rows(&addresses)
+            .filter(|(i, _)| *i == interface)
+            .filter_map(|(_, s)| s.parse::<Ipv4Addr>().ok())
+            .filter(|ip| local(*ip, interface));
+        let Some(ip) = ips.next() else {
+            continue;
+        };
+        if ips.next().is_some() {
+            return None;
+        }
+        return Some(Target {
+            id,
+            pair,
+            ip,
+            interface,
+        });
     }
-    Some(Target {
-        id,
-        pair,
-        ip,
-        interface,
-    })
+    None
+}
+
+#[test]
+fn ipv4_in_interface_subnet_accepts_private_hosts_and_rejects_self_bcast_public() {
+    let iface = Ipv4Addr::new(192, 168, 1, 53);
+    let mask24 = Ipv4Addr::new(255, 255, 255, 0);
+    assert!(ipv4_in_interface_subnet(
+        Ipv4Addr::new(192, 168, 1, 99),
+        iface,
+        mask24
+    ));
+    assert!(!ipv4_in_interface_subnet(iface, iface, mask24));
+    assert!(!ipv4_in_interface_subnet(
+        Ipv4Addr::new(192, 168, 1, 0),
+        iface,
+        mask24
+    ));
+    assert!(!ipv4_in_interface_subnet(
+        Ipv4Addr::new(192, 168, 1, 255),
+        iface,
+        mask24
+    ));
+    assert!(!ipv4_in_interface_subnet(
+        Ipv4Addr::new(192, 168, 2, 10),
+        iface,
+        mask24
+    ));
+    assert!(!ipv4_in_interface_subnet(
+        Ipv4Addr::LOCALHOST,
+        Ipv4Addr::new(127, 0, 0, 2),
+        Ipv4Addr::new(255, 0, 0, 0)
+    ));
+    assert!(!ipv4_in_interface_subnet(
+        Ipv4Addr::new(8, 8, 8, 8),
+        Ipv4Addr::new(8, 8, 8, 1),
+        mask24
+    ));
+    assert!(!ipv4_in_interface_subnet(
+        Ipv4Addr::new(192, 168, 1, 99),
+        iface,
+        Ipv4Addr::new(255, 0, 255, 0)
+    ));
+    assert!(!ipv4_in_interface_subnet(
+        Ipv4Addr::new(192, 168, 1, 99),
+        iface,
+        Ipv4Addr::new(255, 255, 255, 255)
+    ));
 }
 
 #[test]

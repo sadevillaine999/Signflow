@@ -22,18 +22,18 @@ use windows_sys::Win32::Devices::Usb::{
     USB_DEVICE_DESCRIPTOR_TYPE, USB_INTERFACE_DESCRIPTOR, USB_STRING_DESCRIPTOR_TYPE,
     UsbdPipeTypeBulk, WINUSB_INTERFACE_HANDLE, WINUSB_PIPE_INFORMATION, WinUsb_AbortPipe,
     WinUsb_Free, WinUsb_GetDescriptor, WinUsb_GetOverlappedResult, WinUsb_Initialize,
-    WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe, WinUsb_ReadPipe, WinUsb_SetPipePolicy,
-    WinUsb_WritePipe,
+    WinUsb_QueryInterfaceSettings, WinUsb_QueryPipe, WinUsb_ReadPipe, WinUsb_ResetPipe,
+    WinUsb_SetPipePolicy, WinUsb_WritePipe,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_NO_MORE_ITEMS, GENERIC_READ,
-    GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_IO_PENDING, ERROR_NO_MORE_ITEMS,
+    ERROR_NOT_SUPPORTED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE,
     OPEN_EXISTING,
 };
-use windows_sys::Win32::System::IO::{CancelIoEx, OVERLAPPED};
+use windows_sys::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::{CreateEventW, ResetEvent};
 use windows_sys::core::GUID;
 
@@ -45,6 +45,30 @@ const APPLE_USBMUX_SUBCLASS: u8 = 0xFE;
 const APPLE_USBMUX_PROTOCOL: u8 = 0x02;
 const WINUSB_READ_BUF_SIZE: usize = 65_536;
 
+const IOCTL_USBAAPL_GET_SERIAL: u32 = 0x0022_00AC;
+const IOCTL_USBAAPL_GET_INFO: u32 = 0x0022_00D8;
+const IOCTL_USBAAPL_QUERY_PIPE: u32 = 0x0022_00DC;
+
+const fn ioctl_read_pipe(idx: u8) -> u32 {
+    0x0022_0192 + ((idx as u32) << 2)
+}
+
+const fn ioctl_write_pipe(idx: u8) -> u32 {
+    0x0022_01B1 + ((idx as u32) << 2)
+}
+
+const fn ioctl_reset_pipe(idx: u8) -> u32 {
+    0x0022_01F0 + ((idx as u32) << 2)
+}
+
+// DeviceInterfaceGUID exposed by AppleUsbFilter.dll / usbaapl64.sys ({f0b32be3-6678-4879-9230-e43845d805ee}).
+const GUID_APPLE_MUX1: GUID = GUID {
+    data1: 0xf0b3_2be3,
+    data2: 0x6678,
+    data3: 0x4879,
+    data4: [0x92, 0x30, 0xe4, 0x38, 0x45, 0xd8, 0x05, 0xee],
+};
+
 // DeviceInterfaceGUID registered by Windows AppleUsb.inf ({664be590-54bd-4964-8a8c-6cd1314f6dc2}).
 const GUID_APPLE_WINUSB: GUID = GUID {
     data1: 0x664b_e590,
@@ -52,6 +76,36 @@ const GUID_APPLE_WINUSB: GUID = GUID {
     data3: 0x4964,
     data4: [0x8a, 0x8c, 0x6c, 0xd1, 0x31, 0x4f, 0x6d, 0xc2],
 };
+
+/// Signals `AppleLowerFilter.sys` that a user-mode Apple USB mux listener is active
+/// so Windows switches composite iOS devices into MUX configuration automatically.
+pub struct MuxReadyGuard(HANDLE);
+
+// SAFETY: Kernel event handle kept alive solely for its existence while daemon runs and closed once in Drop.
+unsafe impl Send for MuxReadyGuard {}
+// SAFETY: Handle value is immutable and only closed on final Drop.
+unsafe impl Sync for MuxReadyGuard {}
+
+impl Drop for MuxReadyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+            // SAFETY: `self.0` was created by `CreateEventW` and is closed once here.
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub fn acquire_mux_ready_signal() -> Option<MuxReadyGuard> {
+    let name = wide_z("Global\\com.apple.MobileDeviceProcess.QueryMuxReady");
+    // SAFETY: Creates or opens the non-privileged global manual-reset notification event checked by `AppleLowerFilter.sys`.
+    let handle = unsafe { CreateEventW(null(), 1, 0, name.as_ptr()) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    Some(MuxReadyGuard(handle))
+}
 
 struct DevInfoGuard(HDEVINFO);
 
@@ -202,12 +256,25 @@ fn wide_z(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(Some(0)).collect()
 }
 
-pub fn enumerate_apple_winusb_paths() -> Vec<String> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UsbBackend {
+    AppleMux1,
+    RawWinUsb,
+}
+
+fn device_instance_key(path: &str) -> String {
+    match path.split_once("#{") {
+        Some((prefix, _)) => prefix.to_ascii_lowercase(),
+        None => path.to_ascii_lowercase(),
+    }
+}
+
+fn enumerate_interface_paths(guid: &GUID) -> Vec<String> {
     let mut paths = Vec::new();
-    // SAFETY: Standard SetupAPI enumeration for `GUID_APPLE_WINUSB`.
+    // SAFETY: Standard SetupAPI enumeration for the requested device interface GUID.
     let set = unsafe {
         SetupDiGetClassDevsW(
-            &GUID_APPLE_WINUSB,
+            guid,
             null(),
             null_mut(),
             DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
@@ -231,7 +298,7 @@ pub fn enumerate_apple_winusb_paths() -> Vec<String> {
             SetupDiEnumDeviceInterfaces(
                 set,
                 null(),
-                &GUID_APPLE_WINUSB,
+                guid,
                 index,
                 &mut iface_data,
             )
@@ -311,6 +378,34 @@ pub fn enumerate_apple_winusb_paths() -> Vec<String> {
     }
 
     paths
+}
+
+#[cfg(test)]
+pub fn enumerate_apple_winusb_paths() -> Vec<String> {
+    enumerate_interface_paths(&GUID_APPLE_WINUSB)
+}
+
+fn select_usb_candidates(mux1_paths: Vec<String>, winusb_paths: Vec<String>) -> Vec<(String, UsbBackend)> {
+    let mut candidates = Vec::new();
+    let mut seen_instances = HashSet::new();
+    for path in mux1_paths {
+        seen_instances.insert(device_instance_key(&path));
+        candidates.push((path, UsbBackend::AppleMux1));
+    }
+    for path in winusb_paths {
+        let key = device_instance_key(&path);
+        if seen_instances.insert(key) {
+            candidates.push((path, UsbBackend::RawWinUsb));
+        }
+    }
+    candidates
+}
+
+fn enumerate_apple_usb_candidates() -> Vec<(String, UsbBackend)> {
+    select_usb_candidates(
+        enumerate_interface_paths(&GUID_APPLE_MUX1),
+        enumerate_interface_paths(&GUID_APPLE_WINUSB),
+    )
 }
 
 fn read_serial_udid(winusb: WINUSB_INTERFACE_HANDLE, index: u8) -> Option<String> {
@@ -477,7 +572,12 @@ fn open_apple_winusb(device_path: &str) -> std::io::Result<Option<(UsbDeviceMeta
     let _ = set_pipe_u32(winusb, pipe_out, PIPE_TRANSFER_TIMEOUT, 10_000);
     let _ = set_pipe_bool(winusb, pipe_in, AUTO_CLEAR_STALL, 1);
     let _ = set_pipe_bool(winusb, pipe_in, RAW_IO, 0);
-    let _ = set_pipe_u32(winusb, pipe_in, PIPE_TRANSFER_TIMEOUT, 250);
+    let _ = set_pipe_u32(winusb, pipe_in, PIPE_TRANSFER_TIMEOUT, 0);
+    // SAFETY: `winusb` is initialized and valid bulk pipes were discovered above.
+    unsafe {
+        let _ = WinUsb_ResetPipe(winusb, pipe_in);
+        let _ = WinUsb_ResetPipe(winusb, pipe_out);
+    }
 
     let speed: u64 = if dev_desc.bcdUSB >= 0x0300 {
         5_000_000_000
@@ -645,29 +745,7 @@ fn open_apple_winusb(device_path: &str) -> std::io::Result<Option<(UsbDeviceMeta
                 Ok((transferred as usize).min(chunk.len()))
             };
             let write_one = |data: &[u8]| -> std::io::Result<()> {
-                if data.is_empty() {
-                    let _ = write_chunk(data)?;
-                    return Ok(());
-                }
-                let mut offset = 0usize;
-                while offset < data.len() {
-                    if write_inner.aborted.load(Ordering::Acquire) {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::BrokenPipe,
-                            "winusb write aborted",
-                        ));
-                    }
-                    let max_end = offset.saturating_add(u32::MAX as usize).min(data.len());
-                    let written = write_chunk(&data[offset..max_end])?;
-                    if written == 0 {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::WriteZero,
-                            "WinUsb_WritePipe transferred 0 bytes",
-                        ));
-                    }
-                    offset += written;
-                }
-                Ok(())
+                write_all_chunks(&write_inner.aborted, data, write_chunk)
             };
 
             run_write_pump(
@@ -696,6 +774,341 @@ fn open_apple_winusb(device_path: &str) -> std::io::Result<Option<(UsbDeviceMeta
     Ok(Some((meta, UsbPipeTransport { rx, tx, cancel })))
 }
 
+fn write_all_chunks<F>(
+    aborted: &AtomicBool,
+    data: &[u8],
+    mut write_chunk: F,
+) -> std::io::Result<()>
+where
+    F: FnMut(&[u8]) -> std::io::Result<usize>,
+{
+    if data.is_empty() {
+        let _ = write_chunk(data)?;
+        return Ok(());
+    }
+    let mut offset = 0usize;
+    while offset < data.len() {
+        if aborted.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "usb pipe write aborted",
+            ));
+        }
+        let max_end = offset.saturating_add(u32::MAX as usize).min(data.len());
+        let written = write_chunk(&data[offset..max_end])?;
+        if written == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "USB pipe write transferred 0 bytes",
+            ));
+        }
+        offset += written;
+    }
+    Ok(())
+}
+
+struct AppleMuxInner {
+    file: HANDLE,
+    aborted: AtomicBool,
+}
+
+// SAFETY: File handle is wrapped in `Arc` and closed only once after all reader/writer threads exit.
+unsafe impl Send for AppleMuxInner {}
+// SAFETY: Concurrent overlapped DeviceIoControl operations on separate pipe handles are thread-safe.
+unsafe impl Sync for AppleMuxInner {}
+
+impl AppleMuxInner {
+    fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+        // SAFETY: `self.file` remains open while any `Arc<AppleMuxInner>` is alive.
+        unsafe {
+            let _ = CancelIoEx(self.file, null());
+        }
+    }
+}
+
+impl Drop for AppleMuxInner {
+    fn drop(&mut self) {
+        if !self.file.is_null() && self.file != INVALID_HANDLE_VALUE {
+            // SAFETY: Final owner of `self.file` closes it once here.
+            unsafe {
+                let _ = CloseHandle(self.file);
+            }
+        }
+    }
+}
+
+fn ioctl_overlapped(
+    file: HANDLE,
+    ev: &SyncEvent,
+    code: u32,
+    in_buf: Option<&[u8]>,
+    out_buf: Option<&mut [u8]>,
+) -> std::io::Result<usize> {
+    ev.reset();
+    let ov = UnsafeCell::new(OVERLAPPED {
+        hEvent: ev.0,
+        ..Default::default()
+    });
+    let (in_ptr, in_len) = match in_buf {
+        Some(slice) if !slice.is_empty() => (
+            slice.as_ptr().cast::<std::ffi::c_void>(),
+            u32::try_from(slice.len()).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "ioctl input too large")
+            })?,
+        ),
+        _ => (null(), 0),
+    };
+    let (out_ptr, out_len) = match out_buf {
+        Some(slice) if !slice.is_empty() => (
+            slice.as_mut_ptr().cast::<std::ffi::c_void>(),
+            u32::try_from(slice.len()).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "ioctl output too large")
+            })?,
+        ),
+        _ => (null_mut(), 0),
+    };
+
+    // SAFETY: `file` owns open overlapped handle, `ov` stays pinned in stack frame until
+    // `GetOverlappedResult` completes, and input/output slices outlive this call.
+    let ok = unsafe {
+        DeviceIoControl(
+            file,
+            code,
+            in_ptr,
+            in_len,
+            out_ptr,
+            out_len,
+            null_mut(),
+            ov.get(),
+        )
+    };
+    let b_wait = if ok != 0 {
+        0
+    } else {
+        // SAFETY: Immediate Win32 error check after `DeviceIoControl`.
+        let err = unsafe { GetLastError() };
+        if err != ERROR_IO_PENDING {
+            return Err(std::io::Error::from_raw_os_error(
+                i32::try_from(err).unwrap_or(i32::MAX),
+            ));
+        }
+        1
+    };
+    let mut transferred = 0u32;
+    // SAFETY: Waits for completion and retrieves transferred byte count from kernel.
+    if unsafe { GetOverlappedResult(file, ov.get().cast_const(), &mut transferred, b_wait) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(transferred as usize)
+}
+
+fn open_overlapped_handle(path: &str) -> std::io::Result<HANDLE> {
+    let wide = wide_z(path);
+    // SAFETY: Opens Win32 overlapped device interface handle.
+    let file = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED,
+            null_mut(),
+        )
+    };
+    if file.is_null() || file == INVALID_HANDLE_VALUE {
+        Err(std::io::Error::last_os_error())
+    } else {
+        Ok(file)
+    }
+}
+
+fn open_apple_mux1(device_path: &str) -> std::io::Result<Option<(UsbDeviceMeta, UsbPipeTransport)>> {
+    let file = match open_overlapped_handle(device_path) {
+        Ok(handle) => handle,
+        Err(err)
+            if err.raw_os_error() == Some(ERROR_NOT_SUPPORTED as i32)
+                && !device_path.to_ascii_uppercase().contains("MUX1") =>
+        {
+            let suffixed = format!("{device_path}\\MUX1");
+            open_overlapped_handle(&suffixed)?
+        }
+        Err(err) => return Err(err),
+    };
+    let mut guard = InitWinUsbGuard {
+        file,
+        winusb: null_mut(),
+    };
+
+    let ev = SyncEvent::new()?;
+    let mut info_buf = [0u8; 36];
+    let info_len = ioctl_overlapped(guard.file, &ev, IOCTL_USBAAPL_GET_INFO, None, Some(&mut info_buf))?;
+    if info_len < 35 {
+        return Ok(None);
+    }
+    let bcd_usb = u16::from_le_bytes([info_buf[10], info_buf[11]]);
+    let vid = u16::from_le_bytes([info_buf[16], info_buf[17]]);
+    let pid = u16::from_le_bytes([info_buf[18], info_buf[19]]);
+    if vid != APPLE_VID || !(APPLE_PID_LOW..=APPLE_PID_HIGH).contains(&pid) {
+        return Ok(None);
+    }
+    let num_endpoints = info_buf[30];
+    let iface_class = info_buf[31];
+    let iface_subclass = info_buf[32];
+    let iface_protocol = info_buf[33];
+    if iface_class != APPLE_USBMUX_CLASS
+        || iface_subclass != APPLE_USBMUX_SUBCLASS
+        || iface_protocol != APPLE_USBMUX_PROTOCOL
+    {
+        return Ok(None);
+    }
+
+    let mut pipe_in_idx = 0u8;
+    let mut pipe_out_idx = 0u8;
+    let mut out_max_pkt = 512usize;
+    let max_pipes = num_endpoints.min(7);
+    for pipe_idx in 1..=max_pipes {
+        let mut in_p = [0u8; 24];
+        in_p[0..4].copy_from_slice(&u32::from(pipe_idx).to_le_bytes());
+        let mut out_p = [0u8; 24];
+        let Ok(n) = ioctl_overlapped(
+            guard.file,
+            &ev,
+            IOCTL_USBAAPL_QUERY_PIPE,
+            Some(&in_p),
+            Some(&mut out_p),
+        ) else {
+            continue;
+        };
+        if n < 12 {
+            continue;
+        }
+        let max_pkt = u16::from_le_bytes([out_p[4], out_p[5]]);
+        let pipe_id = out_p[6];
+        let pipe_type = u32::from_le_bytes([out_p[8], out_p[9], out_p[10], out_p[11]]);
+        if pipe_type == u32::try_from(UsbdPipeTypeBulk).unwrap_or(2) {
+            if (pipe_id & 0x80) != 0 {
+                if pipe_in_idx == 0 {
+                    pipe_in_idx = pipe_idx;
+                }
+            } else if pipe_out_idx == 0 {
+                pipe_out_idx = pipe_idx;
+                out_max_pkt = usize::from(max_pkt).max(64);
+            }
+        }
+    }
+    if pipe_in_idx == 0 || pipe_out_idx == 0 {
+        return Ok(None);
+    }
+
+    let mut ser_buf = [0u8; 256];
+    let ser_len = ioctl_overlapped(
+        guard.file,
+        &ev,
+        IOCTL_USBAAPL_GET_SERIAL,
+        None,
+        Some(&mut ser_buf),
+    )?;
+    let nul_pos = ser_buf[..ser_len]
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(ser_len);
+    let raw_serial = String::from_utf8_lossy(&ser_buf[..nul_pos]);
+    let Some(udid) = normalize_usb_serial_to_udid(&raw_serial) else {
+        return Ok(None);
+    };
+
+    let _ = ioctl_overlapped(guard.file, &ev, ioctl_reset_pipe(pipe_in_idx), None, None);
+    let _ = ioctl_overlapped(guard.file, &ev, ioctl_reset_pipe(pipe_out_idx), None, None);
+
+    let speed: u64 = if bcd_usb >= 0x0300 {
+        5_000_000_000
+    } else {
+        480_000_000
+    };
+
+    // Ownership transfers cleanly from `guard` to `Arc<AppleMuxInner>`.
+    let inner = Arc::new(AppleMuxInner {
+        file: guard.file,
+        aborted: AtomicBool::new(false),
+    });
+    guard.file = INVALID_HANDLE_VALUE;
+
+    let (rx_tx, rx) = mpsc::channel::<std::io::Result<Vec<u8>>>(128);
+    let (tx, mut tx_rx) = mpsc::channel::<Vec<u8>>(128);
+    let read_code = ioctl_read_pipe(pipe_in_idx);
+    let write_code = ioctl_write_pipe(pipe_out_idx);
+
+    let read_inner = Arc::clone(&inner);
+    if let Err(err) = std::thread::Builder::new()
+        .name("signflow-mux1-in".into())
+        .spawn(move || {
+            let Ok(ev) = SyncEvent::new() else {
+                read_inner.abort();
+                return;
+            };
+            let mut buf = vec![0u8; WINUSB_READ_BUF_SIZE];
+            while !read_inner.aborted.load(Ordering::Acquire) {
+                match ioctl_overlapped(read_inner.file, &ev, read_code, None, Some(&mut buf)) {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        if rx_tx.blocking_send(Ok(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = rx_tx.blocking_send(Err(err));
+                        break;
+                    }
+                }
+            }
+        })
+    {
+        inner.abort();
+        return Err(err);
+    }
+
+    let write_inner = Arc::clone(&inner);
+    if let Err(err) = std::thread::Builder::new()
+        .name("signflow-mux1-out".into())
+        .spawn(move || {
+            let Ok(ev) = SyncEvent::new() else {
+                write_inner.abort();
+                return;
+            };
+            let write_one = |data: &[u8]| -> std::io::Result<()> {
+                write_all_chunks(&write_inner.aborted, data, |chunk| {
+                    let in_opt = if chunk.is_empty() { None } else { Some(chunk) };
+                    ioctl_overlapped(write_inner.file, &ev, write_code, in_opt, None)
+                })
+            };
+            run_write_pump(
+                &mut tx_rx,
+                &write_inner.aborted,
+                false,
+                out_max_pkt,
+                write_one,
+                || write_inner.abort(),
+            );
+        })
+    {
+        inner.abort();
+        return Err(err);
+    }
+
+    let meta = UsbDeviceMeta {
+        udid,
+        product_id: pid,
+        location_id: hash_location_id(&device_instance_key(device_path)),
+        connection_speed: speed,
+    };
+    let cancel_inner = Arc::clone(&inner);
+    let cancel = Arc::new(move || cancel_inner.abort());
+
+    Ok(Some((meta, UsbPipeTransport { rx, tx, cancel })))
+}
+
 struct TrackedUsb {
     device: Arc<UsbMuxDevice>,
     id: u32,
@@ -706,11 +1119,11 @@ async fn sync_paths(
     active: &mut HashMap<String, TrackedUsb>,
     retry_after: &mut HashMap<String, Instant>,
 ) {
-    let paths = match tokio::task::spawn_blocking(enumerate_apple_winusb_paths).await {
+    let candidates = match tokio::task::spawn_blocking(enumerate_apple_usb_candidates).await {
         Ok(list) => list,
         Err(_) => return,
     };
-    let present: HashSet<String> = paths.iter().cloned().collect();
+    let present: HashSet<String> = candidates.iter().map(|(p, _)| p.clone()).collect();
 
     // Detach unplugged or failed USB mux sessions.
     let stale: Vec<String> = active
@@ -732,9 +1145,9 @@ async fn sync_paths(
 
     retry_after.retain(|path, _| present.contains(path));
 
-    // Attach newly visible Apple WinUSB mux interfaces.
+    // Attach newly visible Apple USB mux interfaces.
     let now = Instant::now();
-    for path in paths {
+    for (path, backend) in candidates {
         if active.contains_key(&path) {
             continue;
         }
@@ -751,7 +1164,10 @@ async fn sync_paths(
         }
         let _abandon_guard = AbandonGuard(Arc::clone(&still_wanted));
         let opened = tokio::task::spawn_blocking(move || {
-            let res = open_apple_winusb(&open_path);
+            let res = match backend {
+                UsbBackend::AppleMux1 => open_apple_mux1(&open_path),
+                UsbBackend::RawWinUsb => open_apple_winusb(&open_path),
+            };
             if !still_wanted.load(Ordering::Acquire)
                 && let Ok(Some((_, ref tr))) = res
             {
@@ -888,5 +1304,31 @@ mod tests {
             || {},
         );
         assert!(!saw_empty_zlp, "ZLP write must be skipped once aborted is set");
+    }
+
+    #[test]
+    fn apple_mux1_ioctls_and_instance_dedup_match_apple_usb_filter_contract() {
+        assert_eq!(ioctl_read_pipe(1), 0x0022_0196);
+        assert_eq!(ioctl_read_pipe(2), 0x0022_019A);
+        assert_eq!(ioctl_write_pipe(1), 0x0022_01B5);
+        assert_eq!(ioctl_write_pipe(2), 0x0022_01B9);
+        assert_eq!(ioctl_reset_pipe(1), 0x0022_01F4);
+        assert_eq!(ioctl_reset_pipe(2), 0x0022_01F8);
+
+        let mux1 = r"\\?\USB#VID_05AC&PID_12A8&MI_01#7&23998282&0&0001#{f0b32be3-6678-4879-9230-e43845d805ee}\MUX1".to_owned();
+        let winusb_same = r"\\?\usb#vid_05ac&pid_12a8&mi_01#7&23998282&0&0001#{664be590-54bd-4964-8a8c-6cd1314f6dc2}".to_owned();
+        let winusb_other = r"\\?\usb#vid_05ac&pid_1227#6&111111&0&1#{664be590-54bd-4964-8a8c-6cd1314f6dc2}".to_owned();
+
+        let selected = select_usb_candidates(
+            vec![mux1.clone()],
+            vec![winusb_same, winusb_other.clone()],
+        );
+        assert_eq!(
+            selected,
+            vec![
+                (mux1, UsbBackend::AppleMux1),
+                (winusb_other, UsbBackend::RawWinUsb),
+            ]
+        );
     }
 }

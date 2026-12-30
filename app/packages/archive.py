@@ -78,6 +78,20 @@ def _validate_component(part: str, idx: int, *, allow_nested: bool) -> None:
         raise ValueError("Вложенный код пока не поддерживается.")
 
 
+def is_valid_dir_metadata(item: ZipInfo) -> bool:
+    """Return True when a directory ZIP entry has safe empty metadata."""
+    if not item.is_dir():
+        return False
+    file_type = stat.S_IFMT(item.external_attr >> 16)
+    if file_type not in (0, stat.S_IFDIR, stat.S_IFREG):
+        return False
+    if item.file_size != 0:
+        return False
+    if item.compress_size == 0:
+        return True
+    return item.compress_type == ZIP_DEFLATED and item.compress_size <= 2
+
+
 def _validate_entry_metadata(item: ZipInfo) -> None:
     if item.orig_filename != item.filename or "\x00" in item.orig_filename:
         raise ValueError("Недопустимый путь в архиве.")
@@ -90,7 +104,7 @@ def _validate_entry_metadata(item: ZipInfo) -> None:
     if file_type != 0 and file_type not in (stat.S_IFREG, stat.S_IFDIR):
         raise ValueError("Недопустимый тип записи в архиве.")
     if item.is_dir():
-        if file_type == stat.S_IFREG or item.file_size != 0 or item.compress_size != 0:
+        if not is_valid_dir_metadata(item):
             raise ValueError("Некорректная запись каталога в архиве.")
     elif file_type == stat.S_IFDIR:
         raise ValueError("Некорректная запись файла в архиве.")

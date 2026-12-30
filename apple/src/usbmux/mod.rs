@@ -53,6 +53,13 @@ pub async fn run_daemon() -> Result<(), Report> {
     let no_usb = std::env::var("SIGNFLOW_USBMUX_NO_USB")
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
+    #[cfg(windows)]
+    let _mux_ready_guard = if !no_usb {
+        winusb::acquire_mux_ready_signal()
+    } else {
+        None
+    };
+
     let watcher_handle = if !no_usb {
         #[cfg(windows)]
         {

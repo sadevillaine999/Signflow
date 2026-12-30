@@ -221,7 +221,16 @@ impl UsbMuxDevice {
         }
 
         let conns: ConnTable = Arc::new(Mutex::new(HashMap::new()));
-        let recv_seq = Arc::new(AtomicU16::new(0));
+        let mut init_rx_seq: u16 = 0xFFFF;
+        for pkt in &initial_trailing {
+            if let MuxPacket::Setup { tx_seq, .. }
+            | MuxPacket::Control { tx_seq, .. }
+            | MuxPacket::Tcp { tx_seq, .. } = pkt
+            {
+                init_rx_seq = *tx_seq;
+            }
+        }
+        let recv_seq = Arc::new(AtomicU16::new(init_rx_seq));
         let (writer_tx, mut writer_rx) = mpsc::channel::<OutgoingFrame>(256);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -235,8 +244,13 @@ impl UsbMuxDevice {
         let reader_task = tokio::spawn(async move {
             let mut rx = transport.rx;
             let dispatch = |pkt: MuxPacket| {
-                if !matches!(pkt, MuxPacket::Version { .. }) {
-                    reader_recv_seq.fetch_add(1, Ordering::Relaxed);
+                match &pkt {
+                    MuxPacket::Setup { tx_seq, .. }
+                    | MuxPacket::Control { tx_seq, .. }
+                    | MuxPacket::Tcp { tx_seq, .. } => {
+                        reader_recv_seq.store(*tx_seq, Ordering::Release);
+                    }
+                    MuxPacket::Version { .. } => {}
                 }
                 if let MuxPacket::Tcp {
                     header, payload, ..
@@ -345,7 +359,7 @@ impl UsbMuxDevice {
                     }
                     maybe_msg = writer_rx.recv() => {
                         let Some(msg) = maybe_msg else { break; };
-                        let rx_seq = writer_recv_seq.load(Ordering::Relaxed);
+                        let rx_seq = writer_recv_seq.load(Ordering::Acquire);
                         let encoded = match msg {
                             OutgoingFrame::Tcp { header, payload } => MuxPacket::Tcp {
                                 tx_seq: next_tx_seq,
@@ -947,5 +961,106 @@ mod audit_tests {
             received.len(),
             flood_count as usize * seg_size
         );
+    }
+
+    #[tokio::test]
+    async fn rx_seq_tracks_0xffff_then_device_tx_seq_without_off_by_one() {
+        let (to_dev_tx, mut to_dev_rx) = mpsc::channel::<Vec<u8>>(16);
+        let (from_dev_tx, from_dev_rx) = mpsc::channel::<std::io::Result<Vec<u8>>>(16);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancelled_flag = Arc::clone(&cancelled);
+        let (observed_tx, mut observed_rx) = mpsc::unbounded_channel::<(u16, u16, u8)>();
+
+        tokio::spawn(async move {
+            let mut dec = MuxDecoder::default();
+            // 1. Wait for Version, reply with Version(2, 0, 0).
+            while let Some(raw) = to_dev_rx.recv().await {
+                if let Ok(pkts) = dec.push(&raw)
+                    && pkts.iter().any(|p| matches!(p, MuxPacket::Version { .. }))
+                {
+                    let _ = from_dev_tx
+                        .send(Ok(MuxPacket::Version {
+                            major: 2,
+                            minor: 0,
+                            padding: 0,
+                        }
+                        .encode()))
+                        .await;
+                    break;
+                }
+            }
+            // 2. Expect Setup packet, then read TCP packets and verify exact tx_seq/rx_seq.
+            while let Some(raw) = to_dev_rx.recv().await {
+                let Ok(pkts) = dec.push(&raw) else { break };
+                for pkt in pkts {
+                    if let MuxPacket::Tcp {
+                        tx_seq,
+                        rx_seq,
+                        header,
+                        ..
+                    } = pkt
+                    {
+                        let _ = observed_tx.send((tx_seq, rx_seq, header.flags));
+                        if (header.flags & TH_SYN) != 0 {
+                            // Send a Control packet (tx_seq=0) and then SYN-ACK (tx_seq=1).
+                            let ctrl = MuxPacket::Control {
+                                tx_seq: 0,
+                                rx_seq: 1,
+                                payload: b"\x03".to_vec(),
+                            };
+                            let _ = from_dev_tx.send(Ok(ctrl.encode())).await;
+                            let syn_ack = MuxPacket::Tcp {
+                                tx_seq: 1,
+                                rx_seq: 1,
+                                header: TcpHeader {
+                                    sport: header.dport,
+                                    dport: header.sport,
+                                    seq: 500,
+                                    ack: header.seq.wrapping_add(1),
+                                    data_offset: 0x50,
+                                    flags: TH_SYN | TH_ACK,
+                                    window: 256,
+                                    checksum: 0,
+                                    urgent_ptr: 0,
+                                },
+                                payload: Vec::new(),
+                            };
+                            let _ = from_dev_tx.send(Ok(syn_ack.encode())).await;
+                        }
+                    }
+                }
+            }
+        });
+
+        let dev = UsbMuxDevice::start(
+            903,
+            UsbDeviceMeta {
+                udid: "PH-RXSEQ".into(),
+                product_id: 0x12A8,
+                location_id: 11,
+                connection_speed: 480_000_000,
+            },
+            UsbPipeTransport {
+                rx: from_dev_rx,
+                tx: to_dev_tx,
+                cancel: Arc::new(move || cancelled_flag.store(true, Ordering::SeqCst)),
+            },
+        )
+        .await
+        .unwrap();
+
+        let _conn = dev.connect(62078).await.unwrap();
+        let syn = timeout(Duration::from_secs(2), observed_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(syn, (1, 0xFFFF, TH_SYN));
+
+        let ack = timeout(Duration::from_secs(2), observed_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ack, (2, 1, TH_ACK));
+        dev.shutdown().await;
     }
 }
