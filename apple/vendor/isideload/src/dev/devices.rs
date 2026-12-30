@@ -247,7 +247,7 @@ mod audit_tests {
 </dict>
 </plist>"#;
             storage
-                .store_data("ani_state", state_plist.as_bytes())
+                .store_data(crate::anisette::remote_v3::ANISETTE_STATE_KEY, state_plist.as_bytes())
                 .unwrap();
             let provider = RemoteV3AnisetteProvider::new(&base_url, Box::new(storage), "0".into())
                 .unwrap();

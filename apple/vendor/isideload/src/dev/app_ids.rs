@@ -407,7 +407,7 @@ mod audit_tests {
 </dict>
 </plist>"#;
             storage
-                .store_data("ani_state", state_plist.as_bytes())
+                .store_data(crate::anisette::remote_v3::ANISETTE_STATE_KEY, state_plist.as_bytes())
                 .unwrap();
             let provider = RemoteV3AnisetteProvider::new(&base_url, Box::new(storage), "0".into())
                 .unwrap();
@@ -497,7 +497,7 @@ mod audit_tests {
         let base_url = format!("http://{addr}");
         let storage = InMemoryStorage::new();
         let state_plist = r#"<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>keychain_identifier</key><data>AQEBAQEBAQEBAQEBAQEBAQ==</data><key>adi_pb</key><data>AQIDBA==</data></dict></plist>"#;
-        storage.store_data("ani_state", state_plist.as_bytes()).unwrap();
+        storage.store_data(crate::anisette::remote_v3::ANISETTE_STATE_KEY, state_plist.as_bytes()).unwrap();
         let provider = RemoteV3AnisetteProvider::new(&base_url, Box::new(storage), "0".into()).unwrap();
         let anisette = AnisetteDataGenerator::new(Arc::new(RwLock::new(provider)));
         let info = AnisetteClientInfo {

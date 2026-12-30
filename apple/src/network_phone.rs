@@ -42,6 +42,59 @@ const LABEL: &str = "Signflow";
 const IO_DEADLINE: Duration = Duration::from_secs(8);
 const INSTALL_TOTAL_DEADLINE: Duration = Duration::from_secs(600);
 const INSTALL_MAX_FRAMES: usize = 2048;
+pub(crate) const HEARTBEAT_SERVICE: &str = "com.apple.mobile.heartbeat";
+const HEARTBEAT_INIT_TIMEOUT: Duration = Duration::from_secs(4);
+const HEARTBEAT_DEFAULT_WAIT: Duration = Duration::from_secs(45);
+
+pub(crate) struct HeartbeatGuard {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl HeartbeatGuard {
+    pub(crate) async fn start(mut stream: Idevice) -> Result<Self, Report> {
+        let first = read_frame(&mut stream, HEARTBEAT_INIT_TIMEOUT).await?;
+        if first.get("Command").and_then(Plist::as_string) != Some("Marco") {
+            bail!("unexpected heartbeat initial frame");
+        }
+        let mut wait_limit = first
+            .get("Interval")
+            .and_then(Plist::as_unsigned_integer)
+            .map_or(HEARTBEAT_DEFAULT_WAIT, |secs| {
+                Duration::from_secs(secs.clamp(5, 60).saturating_mul(3))
+            });
+        let mut polo = Dictionary::new();
+        polo.insert("Command".into(), "Polo".into());
+        send_frame(&mut stream, &polo, IO_DEADLINE).await?;
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok(msg) = read_frame(&mut stream, wait_limit).await else {
+                    break;
+                };
+                if let Some(secs) = msg.get("Interval").and_then(Plist::as_unsigned_integer) {
+                    wait_limit = Duration::from_secs(secs.clamp(5, 60).saturating_mul(3));
+                }
+                match msg.get("Command").and_then(Plist::as_string) {
+                    Some("Marco") => {
+                        let mut reply = Dictionary::new();
+                        reply.insert("Command".into(), "Polo".into());
+                        if send_frame(&mut stream, &reply, IO_DEADLINE).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some("SleepyTime") => break,
+                    _ => {}
+                }
+            }
+        });
+        Ok(Self { task })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DeviceError {
@@ -907,6 +960,17 @@ impl Endpoint {
             .context(self.trust_error())?)
     }
 
+    async fn start_wifi_heartbeat(&self, lockdown: &mut LockdownClient) -> Option<HeartbeatGuard> {
+        if self.route != Route::Network {
+            return None;
+        }
+        let stream = self
+            .open_service_on_lockdown(lockdown, HEARTBEAT_SERVICE)
+            .await
+            .ok()?;
+        HeartbeatGuard::start(stream).await.ok()
+    }
+
     async fn inventory(&self) -> Result<InstallationProxyClient, Report> {
         let mut lockdown = self.lockdown().await?;
         let stream = self
@@ -929,6 +993,14 @@ impl Endpoint {
         options.insert(
             "BundleIDs".into(),
             Plist::Array(vec![identity.bundle_id.into()]),
+        );
+        options.insert(
+            "ReturnAttributes".into(),
+            Plist::Array(vec![
+                "CFBundleIdentifier".into(),
+                "CFBundleShortVersionString".into(),
+                "CFBundleVersion".into(),
+            ]),
         );
         let mut request = Dictionary::new();
         request.insert("Command".into(), "Lookup".into());
@@ -958,7 +1030,14 @@ impl Endpoint {
 
     pub async fn confirm(&self, identity: &Identity<'_>) -> Result<(), Report> {
         self.assert_route().await.context(DeviceError::Unconfirmed)?;
-        let mut proxy = self.inventory().await.context(DeviceError::Unconfirmed)?;
+        let mut lockdown = self.lockdown().await.context(DeviceError::Unconfirmed)?;
+        let _heartbeat = self.start_wifi_heartbeat(&mut lockdown).await;
+        let stream = self
+            .open_service_on_lockdown(&mut lockdown, &InstallationProxyClient::service_name())
+            .await
+            .context(DeviceError::Unconfirmed)?;
+        drop(lockdown);
+        let mut proxy = InstallationProxyClient::new(stream);
         let entry = Self::lookup_on_proxy(&mut proxy, identity)
             .await
             .context(DeviceError::Unconfirmed)?;
@@ -1007,6 +1086,8 @@ impl Endpoint {
         if bundle {
             crate::emit(json!({"event":"progress","stage":"services"}));
         }
+
+        let _heartbeat = self.start_wifi_heartbeat(&mut lockdown).await;
 
         let proxy_stream = self
             .open_service_on_lockdown(&mut lockdown, &InstallationProxyClient::service_name())
@@ -2534,5 +2615,44 @@ mod tests {
             matches!(res, Ok(Err(_))),
             "lock_value must fail fast on >MAX frame header without waiting or allocating 64 MiB: {res:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn wifi_heartbeat_guard_responds_marco_polo_and_aborts_on_drop() {
+        let (client_io, server_io) = tokio::io::duplex(4096);
+        let mut peer = Idevice::new(Box::new(server_io), LABEL);
+
+        let server = tokio::spawn(async move {
+            let mut marco1 = Dictionary::new();
+            marco1.insert("Command".into(), "Marco".into());
+            marco1.insert("Interval".into(), 10u64.into());
+            send_frame(&mut peer, &marco1, IO_DEADLINE).await.unwrap();
+
+            let polo1 = read_frame(&mut peer, IO_DEADLINE).await.unwrap();
+            assert_eq!(polo1.get("Command").and_then(Plist::as_string), Some("Polo"));
+
+            let mut marco2 = Dictionary::new();
+            marco2.insert("Command".into(), "Marco".into());
+            marco2.insert("Interval".into(), 10u64.into());
+            send_frame(&mut peer, &marco2, IO_DEADLINE).await.unwrap();
+
+            let polo2 = read_frame(&mut peer, IO_DEADLINE).await.unwrap();
+            assert_eq!(polo2.get("Command").and_then(Plist::as_string), Some("Polo"));
+
+            // After guard is dropped, reading the next frame fails promptly with EOF.
+            read_frame(&mut peer, Duration::from_secs(2)).await
+        });
+
+        let guard = HeartbeatGuard::start(Idevice::new(Box::new(client_io), LABEL))
+            .await
+            .expect("initial Marco/Polo handshake must succeed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(guard);
+
+        let after_drop = timeout(Duration::from_secs(2), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(after_drop.is_err(), "dropping HeartbeatGuard must close peer stream cleanly");
     }
 }

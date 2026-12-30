@@ -79,7 +79,8 @@ impl AnisetteData {
             "loc": "en_US",
             "pbe": "false",
             "prkgen": "true",
-            "svct": "iCloud"
+            "svct": "iCloud",
+            "capp": "Xcode"
         });
 
         for (key, value) in headers {
@@ -210,5 +211,25 @@ impl AnisetteDataGenerator {
 
     pub fn get_provider(&self) -> Arc<RwLock<dyn AnisetteProvider + Send + Sync>> {
         self.provider.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_provided_data_sets_xcode_capp() {
+        let data = AnisetteData {
+            machine_id: "mid".into(),
+            one_time_password: "otp".into(),
+            routing_info: "0".into(),
+            _device_description: "desc".into(),
+            device_unique_identifier: "uid".into(),
+            _local_user_id: "luid".into(),
+            generated_at: SystemTime::now(),
+        };
+        let cpd = data.get_client_provided_data();
+        assert_eq!(cpd.get("capp").and_then(plist::Value::as_string), Some("Xcode"));
     }
 }

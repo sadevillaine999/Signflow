@@ -331,10 +331,11 @@ struct TrustedSession {
     lockdown: LockdownClient,
     tls_cfg: Arc<ClientConfig>,
     route: Route,
+    _heartbeat: Option<super::HeartbeatGuard>,
 }
 
 impl TrustedSession {
-    async fn open_service(&mut self, service_name: &str) -> Result<Idevice, Report> {
+    async fn open_service_raw(&mut self, service_name: &str) -> Result<Idevice, Report> {
         let (port, ssl) = lock_start_service(&mut self.lockdown, service_name, IO_DEADLINE)
             .await
             .map_err(|_| report!(DeviceActionError::ServiceUnavailable("start_service")))?;
@@ -349,6 +350,24 @@ impl TrustedSession {
             return Ok(raw);
         }
         pinned_tls_with_config(raw, &self.tls_cfg).await
+    }
+
+    async fn ensure_wifi_heartbeat(&mut self) {
+        if self.route != Route::Network || self._heartbeat.is_some() {
+            return;
+        }
+        if let Ok(stream) = self.open_service_raw(super::HEARTBEAT_SERVICE).await
+            && let Ok(guard) = super::HeartbeatGuard::start(stream).await
+        {
+            self._heartbeat = Some(guard);
+        }
+    }
+
+    async fn open_service(&mut self, service_name: &str) -> Result<Idevice, Report> {
+        if service_name != super::HEARTBEAT_SERVICE {
+            self.ensure_wifi_heartbeat().await;
+        }
+        self.open_service_raw(service_name).await
     }
 }
 
@@ -432,6 +451,7 @@ async fn open_trusted_session(
                 lockdown,
                 tls_cfg,
                 route,
+                _heartbeat: None,
             });
         }
     }
@@ -480,6 +500,7 @@ async fn open_trusted_session(
         lockdown,
         tls_cfg,
         route,
+        _heartbeat: None,
     })
 }
 
@@ -629,6 +650,7 @@ async fn probe_single_mux_device(addr: &UsbmuxdAddr, dev: &UsbmuxdDevice) -> Val
                 lockdown,
                 tls_cfg,
                 route,
+                _heartbeat: None,
             };
             if let Ok(mut stream) = ts.open_service(&AmfiClient::service_name()).await {
                 let mut req = Dictionary::new();
@@ -734,6 +756,62 @@ pub(crate) async fn devices_overview_on(
             entry["BuildVersion"] = json!(b.unwrap_or_default());
             entry["Trusted"] = json!(true);
             entry["PairStatus"] = json!("trusted");
+            if let Ok(v) = lock_get_value(
+                &mut lockdown,
+                Some("EnableWifiConnections"),
+                Some("com.apple.mobile.wireless_lockdown"),
+                Duration::from_secs(2),
+            )
+            .await
+            {
+                entry["WifiSyncEnabled"] = json!(v.as_boolean());
+            }
+            if let Ok(Plist::Dictionary(bdict)) = lock_get_value(
+                &mut lockdown,
+                None,
+                Some("com.apple.mobile.battery"),
+                Duration::from_secs(2),
+            )
+            .await
+            {
+                entry["BatteryLevel"] =
+                    json!(bdict.get("BatteryCurrentCapacity").and_then(plist_u64));
+                entry["BatteryCharging"] =
+                    json!(bdict.get("BatteryIsCharging").and_then(Plist::as_boolean));
+            }
+            if let Ok(Plist::Dictionary(ddict)) = lock_get_value(
+                &mut lockdown,
+                None,
+                Some("com.apple.disk_usage"),
+                Duration::from_secs(2),
+            )
+            .await
+            {
+                entry["DiskTotalBytes"] =
+                    json!(ddict.get("TotalDataCapacity").and_then(plist_u64));
+                entry["DiskFreeBytes"] =
+                    json!(ddict.get("TotalDataAvailable").and_then(plist_u64));
+            }
+            let mut ts = TrustedSession {
+                transport: DeviceTransport::Direct(Box::new(target)),
+                lockdown,
+                tls_cfg,
+                route: Route::Network,
+                _heartbeat: None,
+            };
+            if let Ok(mut stream) = ts.open_service(&AmfiClient::service_name()).await {
+                let mut req = Dictionary::new();
+                req.insert("action".into(), 3u64.into());
+                if send_frame(&mut stream, &req, Duration::from_secs(2))
+                    .await
+                    .is_ok()
+                    && let Ok(reply) = read_frame(&mut stream, Duration::from_secs(2)).await
+                    && reply.get("success").and_then(Plist::as_boolean) == Some(true)
+                {
+                    entry["DeveloperModeEnabled"] =
+                        json!(reply.get("status").and_then(Plist::as_boolean));
+                }
+            }
         }
         return Ok(json!({"event": "devices_overview", "devices": [entry]}));
     }
