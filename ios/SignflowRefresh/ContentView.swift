@@ -1,251 +1,795 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum FeedbackTone: Equatable, Sendable {
+    case neutral
+    case ok
+    case error
+
+    var color: Color {
+        switch self {
+        case .neutral: return SignflowPalette.feedbackNeutral
+        case .ok: return SignflowPalette.feedbackOk
+        case .error: return SignflowPalette.feedbackError
+        }
+    }
+}
+
+enum ActiveSheet: Int, Identifiable {
+    case account
+    case settings
+    case history
+
+    var id: Int { rawValue }
+}
+
 @MainActor
 final class RefreshCoordinator: ObservableObject {
     static let shared = RefreshCoordinator()
 
-    @Published var pairingSummary: PairingSummary?
-    @Published var loopbackProbe: LoopbackProbeInfo?
-    @Published var hasVaultSession: Bool = KeychainStore.hasSavedSession()
-    @Published var ipaPaths: [String] = []
-    @Published var isBusy: Bool = false
-    @Published var statusMessage: String = "Готово к обновлению подписей."
-    @Published var errorMessage: String?
-    @Published var lastOutcome: RefreshOutcome?
+    @Published private(set) var persistedState: PersistedAppState
+    @Published private(set) var ipaItems: [IpaMetadata] = []
+    @Published private(set) var installedApps: [InstalledDeviceApp] = []
+    @Published private(set) var pairingSummary: PairingSummary?
+    @Published private(set) var probeInfo: LoopbackProbeInfo?
+    @Published private(set) var hasVaultSession: Bool
+    @Published private(set) var isRefreshing: Bool = false
+    @Published private(set) var isProbing: Bool = false
+    @Published private(set) var feedbackMessage: String = "Добавьте IPA и обновите подпись в одно касание."
+    @Published private(set) var feedbackTone: FeedbackTone = .neutral
+    @Published var activeSheet: ActiveSheet?
 
     private init() {
-        refreshLocalInventory()
+        self.persistedState = LocalStore.load()
+        self.hasVaultSession = KeychainStore.hasSavedSession()
+        self.ipaItems = IpaInspector.scanDocuments()
     }
 
-    func refreshLocalInventory() {
-        hasVaultSession = KeychainStore.hasSavedSession()
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let items = (try? FileManager.default.contentsOfDirectory(at: docs, includingPropertiesForKeys: nil)) ?? []
-        ipaPaths = items
-            .filter { $0.pathExtension.lowercased() == "ipa" }
-            .map(\.path)
-            .sorted()
+    var accountEmail: String? {
+        persistedState.account?.email
+    }
 
-        Task {
-            do {
-                let summary = try await CoreBridge.validatePairing(path: KeychainStore.pairingFileURL.path)
-                self.pairingSummary = summary
-            } catch {
-                self.pairingSummary = nil
+    var activeTeamName: String? {
+        persistedState.account?.teamName
+    }
+
+    var autoRefreshEnabled: Bool {
+        persistedState.autoRefreshEnabled
+    }
+
+    var anisetteUrl: String {
+        persistedState.anisetteUrl
+    }
+
+    var statusMessage: String {
+        feedbackMessage
+    }
+
+    var errorMessage: String? {
+        feedbackTone == .error ? feedbackMessage : nil
+    }
+
+    var isReadyForOneTap: Bool {
+        hasVaultSession && pairingSummary != nil && !ipaItems.isEmpty
+    }
+
+    func reloadAll() {
+        persistedState = LocalStore.load()
+        hasVaultSession = KeychainStore.hasSavedSession()
+        ipaItems = IpaInspector.scanDocuments()
+        Task { await refreshPairingSummary() }
+    }
+
+    func refreshPairingSummary() async {
+        guard KeychainStore.hasPairingFile() else {
+            pairingSummary = nil
+            return
+        }
+        pairingSummary = try? await CoreBridge.validatePairing(path: KeychainStore.pairingFileURL.path)
+    }
+
+    func setFeedback(_ message: String, tone: FeedbackTone = .neutral) {
+        feedbackMessage = message
+        feedbackTone = tone
+    }
+
+    func saveAuthenticatedAccount(
+        email: String,
+        token: String,
+        duration: UInt64,
+        expiry: UInt64,
+        adsid: String,
+        team: AuthTeamInfo?
+    ) async throws {
+        let anisette = persistedState.anisetteUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let input = StoredSessionInput(
+            email: email,
+            token: token,
+            duration: duration,
+            expiry: expiry,
+            adsid: adsid,
+            teamId: team?.id,
+            anisetteUrl: anisette.isEmpty ? nil : anisette
+        )
+        try await KeychainStore.saveSession(input)
+        hasVaultSession = true
+        persistedState.account = AccountProfileMeta(
+            email: email,
+            teamId: team?.id ?? "",
+            teamName: team?.name ?? ""
+        )
+        LocalStore.save(persistedState)
+        setFeedback("Вход выполнен: \(email)", tone: .ok)
+    }
+
+    func saveManualSession(_ session: StoredSessionInput) async throws {
+        try await KeychainStore.saveSession(session)
+        hasVaultSession = true
+        persistedState.account = AccountProfileMeta(
+            email: session.email,
+            teamId: session.teamId ?? "",
+            teamName: session.teamId ?? ""
+        )
+        LocalStore.save(persistedState)
+        setFeedback("Сессия сохранена в Keychain.", tone: .ok)
+    }
+
+    func signOutAccount() {
+        KeychainStore.clearSession()
+        hasVaultSession = false
+        persistedState.account = nil
+        LocalStore.save(persistedState)
+        setFeedback("Выход из аккаунта выполнен.", tone: .neutral)
+    }
+
+    func updateAutoRefresh(_ enabled: Bool) {
+        persistedState.autoRefreshEnabled = enabled
+        LocalStore.save(persistedState)
+        BackgroundScheduler.syncSchedule(enabled: enabled)
+        setFeedback(
+            enabled ? "Автообновление каждые ~12 часов включено." : "Фоновое автообновление отключено.",
+            tone: .neutral
+        )
+    }
+
+    func updateAnisetteUrl(_ raw: String) async throws {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty {
+            guard clean.lowercased().hasPrefix("https://"),
+                  let parsed = URL(string: clean),
+                  let host = parsed.host,
+                  !host.isEmpty else {
+                throw CoreBridgeError.nativeError("Укажите корректный HTTPS URL для сервера Anisette.")
             }
+        }
+        persistedState.anisetteUrl = clean
+        LocalStore.save(persistedState)
+
+        if KeychainStore.hasSavedSession(), let existing = try? await KeychainStore.loadSession() {
+            let updated = StoredSessionInput(
+                email: existing.email,
+                token: existing.token,
+                duration: existing.duration,
+                expiry: existing.expiry,
+                adsid: existing.adsid,
+                teamId: existing.teamId,
+                anisetteUrl: clean.isEmpty ? nil : clean
+            )
+            try await KeychainStore.saveSession(updated)
         }
     }
 
-    func runOneTapRefresh() async {
-        guard !isBusy else { return }
-        isBusy = true
-        errorMessage = nil
-        statusMessage = "Проверяем pairing и loopback 10.7.0.1…"
-        defer { isBusy = false }
+    func clearHistory() {
+        persistedState.history.removeAll()
+        LocalStore.save(persistedState)
+    }
+
+    @discardableResult
+    func importPairingURL(_ url: URL) async throws -> PairingSummary {
+        let summary = try await KeychainStore.importPairing(from: url)
+        pairingSummary = summary
+        setFeedback("Pairing готов (UDID: \(summary.udid)).", tone: .ok)
+        return summary
+    }
+
+    func importFiles(_ urls: [URL]) async {
+        var addedIpas = 0
+        var importedPairings = 0
+        var lastError: String?
+
+        for url in urls {
+            let ext = url.pathExtension.lowercased()
+            do {
+                if ext == "mobiledevicepairing" || url.lastPathComponent.lowercased().contains("pairing") {
+                    let _ = try await KeychainStore.importPairing(from: url)
+                    importedPairings += 1
+                } else {
+                    let _ = try IpaInspector.importIpa(from: url)
+                    addedIpas += 1
+                }
+            } catch {
+                lastError = error.localizedDescription
+            }
+        }
+
+        ipaItems = IpaInspector.scanDocuments()
+        await refreshPairingSummary()
+
+        if let lastError, addedIpas == 0 && importedPairings == 0 {
+            setFeedback(lastError, tone: .error)
+        } else if addedIpas > 0 && importedPairings > 0 {
+            setFeedback("Добавлено IPA: \(addedIpas), файл сопряжения обновлён.", tone: .ok)
+        } else if importedPairings > 0 {
+            setFeedback("Файл сопряжения (.mobiledevicepairing) импортирован.", tone: .ok)
+        } else if addedIpas > 0 {
+            setFeedback("Добавлено IPA: \(addedIpas).", tone: .ok)
+        }
+    }
+
+    func deleteIpa(_ ipa: IpaMetadata) {
+        try? FileManager.default.removeItem(atPath: ipa.filePath)
+        persistedState.recordsByFile.removeValue(forKey: ipa.fileName)
+        LocalStore.save(persistedState)
+        ipaItems = IpaInspector.scanDocuments()
+        setFeedback("Удалено: \(ipa.fileName)", tone: .neutral)
+    }
+
+    func probeDevice() async {
+        guard KeychainStore.hasPairingFile() else {
+            setFeedback("Сначала добавьте файл .mobiledevicepairing в Настройках.", tone: .error)
+            return
+        }
+        guard !isProbing else { return }
+        isProbing = true
+        defer { isProbing = false }
 
         do {
-            refreshLocalInventory()
-            let pairingPath = KeychainStore.pairingFileURL.path
-            let summary = try await CoreBridge.validatePairing(path: pairingPath)
-            pairingSummary = summary
-
-            let (keyB64, envelope) = try KeychainStore.loadSealedEnvelope()
-            let probe = try await TunnelController.ensureLoopbackReady(pairingPath: pairingPath)
-            loopbackProbe = probe
-
-            guard !ipaPaths.isEmpty else {
-                errorMessage = "Положите .ipa файлы в папку Documents приложения SignflowRefresh через Signflow на ПК или «Файлы»."
-                return
+            let info = try await TunnelController.ensureLoopbackReady(pairingPath: KeychainStore.pairingFileURL.path)
+            probeInfo = info
+            if let apps = try? await CoreBridge.listInstalledApps(
+                host: info.host,
+                port: info.port,
+                pairingPath: KeychainStore.pairingFileURL.path
+            ) {
+                installedApps = apps
             }
+            setFeedback("Устройство готово: \(info.deviceName) (iOS \(info.productVersion))", tone: .ok)
+        } catch {
+            probeInfo = nil
+            setFeedback(error.localizedDescription, tone: .error)
+        }
+    }
 
-            statusMessage = "Переподписываем и устанавливаем (\(ipaPaths.count))…"
-            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-                .appendingPathComponent("SignflowRefresh", isDirectory: true)
+    @discardableResult
+    func runOneTapRefresh(background: Bool = false) async -> Bool {
+        let currentIpas = IpaInspector.scanDocuments()
+        ipaItems = currentIpas
+        return await refreshFiles(currentIpas.map(\.filePath), background: background)
+    }
+
+    @discardableResult
+    func refreshSingleIpa(_ ipa: IpaMetadata) async -> Bool {
+        await refreshFiles([ipa.filePath], background: false)
+    }
+
+    private func refreshFiles(_ paths: [String], background: Bool) async -> Bool {
+        guard !isRefreshing else { return false }
+        persistedState = LocalStore.load()
+        hasVaultSession = KeychainStore.hasSavedSession()
+
+        guard hasVaultSession else {
+            setFeedback("Войдите в Apple ID для подписи приложений.", tone: .error)
+            if !background { activeSheet = .account }
+            return false
+        }
+        guard KeychainStore.hasPairingFile() else {
+            setFeedback("Добавьте файл .mobiledevicepairing в Настройках.", tone: .error)
+            if !background { activeSheet = .settings }
+            return false
+        }
+        guard !paths.isEmpty else {
+            setFeedback("Добавьте хотя бы один файл .ipa для обновления.", tone: .neutral)
+            return false
+        }
+
+        isRefreshing = true
+        setFeedback("Подготовка локального туннеля и подпись...", tone: .neutral)
+        defer { isRefreshing = false }
+
+        do {
+            let sealed = try KeychainStore.loadSealedEnvelope()
+            let probe = try await TunnelController.ensureLoopbackReady(pairingPath: KeychainStore.pairingFileURL.path)
+            probeInfo = probe
+
+            let anisetteClean = persistedState.anisetteUrl.trimmingCharacters(in: .whitespacesAndNewlines)
             let config = RefreshConfig(
                 loopbackHost: TunnelController.loopbackHost,
                 lockdownPort: TunnelController.lockdowndPort,
-                pairingPath: pairingPath,
-                vaultKeyB64: keyB64,
+                pairingPath: KeychainStore.pairingFileURL.path,
+                vaultKeyB64: sealed.keyB64,
                 vaultAad: KeychainStore.vaultAAD,
-                sealedAccountEnvelope: envelope,
-                storageDir: appSupport.path,
-                ipaPaths: ipaPaths,
-                anisetteUrl: nil
+                sealedAccountEnvelope: sealed.envelope,
+                storageDir: KeychainStore.isideloadStorageURL.path,
+                ipaPaths: paths,
+                anisetteUrl: anisetteClean.isEmpty ? nil : anisetteClean
             )
+
             let outcome = try await CoreBridge.refreshApps(config: config)
-            lastOutcome = outcome
+            LocalStore.applyOutcome(outcome, ipas: ipaItems, to: &persistedState)
+
+            if let apps = try? await CoreBridge.listInstalledApps(
+                host: TunnelController.loopbackHost,
+                port: TunnelController.lockdowndPort,
+                pairingPath: KeychainStore.pairingFileURL.path
+            ) {
+                installedApps = apps
+            }
+
             if outcome.failed.isEmpty {
-                statusMessage = "Обновлено приложений: \(outcome.refreshed.count)."
+                setFeedback("Обновлено приложений: \(outcome.refreshed.count)", tone: .ok)
+                return true
+            } else if !outcome.refreshed.isEmpty {
+                setFeedback(
+                    "Обновлено: \(outcome.refreshed.count), ошибок: \(outcome.failed.count)",
+                    tone: .error
+                )
+                return false
             } else {
-                statusMessage = "Установлено \(outcome.refreshed.count), ошибок: \(outcome.failed.count)."
+                let firstErr = outcome.failed.first?.detail ?? "Не удалось обновить подпись."
+                setFeedback(firstErr, tone: .error)
+                return false
             }
         } catch {
-            errorMessage = error.localizedDescription
-            statusMessage = "Не удалось обновить подписи."
+            setFeedback(error.localizedDescription, tone: .error)
+            return false
         }
     }
 }
 
 struct ContentView: View {
     @EnvironmentObject private var coordinator: RefreshCoordinator
-    @State private var showSetupSheet = false
-    @State private var showFileImporter = false
+
+    @State private var showFileImporter: Bool = false
+    @State private var pendingDeleteIpa: IpaMetadata?
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 18) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Label(
-                        coordinator.pairingSummary.map { "Pairing: \($0.udid)" } ?? "Pairing: не загружен",
-                        systemImage: coordinator.pairingSummary == nil ? "xmark.circle" : "checkmark.seal.fill"
-                    )
-                    Label(
-                        coordinator.hasVaultSession ? "Сеанс Apple: сохранён в Keychain" : "Сеанс Apple: не настроен",
-                        systemImage: coordinator.hasVaultSession ? "key.fill" : "exclamationmark.triangle"
-                    )
-                    Label(
-                        "Режим туннеля: \(TunnelController.mode == .embeddedPacketTunnel ? "Встроенный NEPacketTunnel" : "Внешний Loopback VPN (LocalDevVPN / WireGuard)")",
-                        systemImage: "network"
-                    )
-                    Label(
-                        "IPA в Documents: \(coordinator.ipaPaths.count)",
-                        systemImage: "doc.zipper"
-                    )
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding()
-                .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        ZStack {
+            HorizonBackgroundView(isReady: coordinator.probeInfo != nil || coordinator.isReadyForOneTap)
 
-                Button {
-                    Task {
-                        await coordinator.runOneTapRefresh()
-                    }
-                } label: {
-                    HStack {
-                        if coordinator.isBusy {
-                            ProgressView()
-                                .tint(.white)
+            VStack(spacing: 0) {
+                topBar
+                    .padding(.horizontal, 18)
+                    .padding(.top, 10)
+                    .padding(.bottom, 8)
+
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 16) {
+                        heroControlBlock
+                            .padding(.top, 18)
+
+                        if !coordinator.isReadyForOneTap {
+                            setupChecklistCard
                         }
-                        Text(coordinator.isBusy ? "Обновляем…" : "Обновить подписи")
-                            .fontWeight(.semibold)
+
+                        ipaSection
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 14)
+                    .padding(.horizontal, 18)
+                    .padding(.bottom, 30)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(coordinator.isBusy)
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            coordinator.reloadAll()
+        }
+        .sheet(item: $coordinator.activeSheet) { sheet in
+            switch sheet {
+            case .account:
+                AccountSheetView(coordinator: coordinator)
+            case .settings:
+                SettingsSheetView(coordinator: coordinator)
+            case .history:
+                HistorySheetView(coordinator: coordinator)
+            }
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: [.data, .archive],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case let .success(urls):
+                Task { await coordinator.importFiles(urls) }
+            case let .failure(err):
+                coordinator.setFeedback(err.localizedDescription, tone: .error)
+            }
+        }
+        .alert(
+            "Удалить IPA?",
+            isPresented: Binding(
+                get: { pendingDeleteIpa != nil },
+                set: { if !$0 { pendingDeleteIpa = nil } }
+            ),
+            presenting: pendingDeleteIpa
+        ) { item in
+            Button("Удалить", role: .destructive) {
+                coordinator.deleteIpa(item)
+                pendingDeleteIpa = nil
+            }
+            Button("Отмена", role: .cancel) {
+                pendingDeleteIpa = nil
+            }
+        } message: { item in
+            Text("Файл «\(item.fileName)» будет удалён из локального хранилища Signflow.")
+        }
+    }
 
-                Text(coordinator.statusMessage)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
+    private var topBar: some View {
+        HStack(spacing: 8) {
+            SignflowWordmark(size: 27)
+                .layoutPriority(1)
 
-                if let err = coordinator.errorMessage {
-                    Text(err)
-                        .font(.footnote)
-                        .foregroundStyle(.red)
-                        .multilineTextAlignment(.center)
+            Spacer(minLength: 8)
+
+            Button {
+                coordinator.activeSheet = .account
+            } label: {
+                Text(accountButtonTitle)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 118)
+            }
+            .buttonStyle(NavPillStyle())
+
+            Button {
+                coordinator.activeSheet = .settings
+            } label: {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 14, weight: .medium))
+            }
+            .buttonStyle(NavPillStyle(compact: true))
+            .accessibilityLabel("Настройки")
+
+            Button {
+                coordinator.activeSheet = .history
+            } label: {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.system(size: 14, weight: .medium))
+            }
+            .buttonStyle(NavPillStyle(compact: true))
+            .accessibilityLabel("История")
+        }
+    }
+
+    private var accountButtonTitle: String {
+        if let email = coordinator.accountEmail, coordinator.hasVaultSession {
+            if let at = email.firstIndex(of: "@") {
+                return String(email[..<at])
+            }
+            return email
+        }
+        return "Войти"
+    }
+
+    private var heroControlBlock: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 8) {
+                deviceStatusChip
+                autoRefreshChip
+            }
+
+            Button {
+                Task { await coordinator.runOneTapRefresh(background: false) }
+            } label: {
+                HStack(spacing: 10) {
+                    if coordinator.isRefreshing {
+                        ProgressView()
+                            .tint(SignflowPalette.lightHeading)
+                    }
+                    Text(coordinator.isRefreshing ? "Обновление подписей..." : "Обновить подписи")
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(FlowButtonStyle(tone: .primary, roundness: 14, minHeight: 50))
+            .disabled(coordinator.isRefreshing)
+
+            Button {
+                showFileImporter = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "plus")
+                    Text("Добавить IPA")
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(FlowButtonStyle(tone: .quiet, roundness: 12, minHeight: 42))
+
+            Text(coordinator.feedbackMessage)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(coordinator.feedbackTone.color)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.top, 2)
+        }
+    }
+
+    private var deviceStatusChip: some View {
+        let ready = coordinator.probeInfo != nil || coordinator.pairingSummary != nil
+        return Button {
+            Task { await coordinator.probeDevice() }
+        } label: {
+            HStack(spacing: 6) {
+                if coordinator.isProbing {
+                    ProgressView()
+                        .scaleEffect(0.75)
+                        .tint(SignflowPalette.chipReadyText)
+                } else {
+                    Image(systemName: coordinator.probeInfo != nil ? "iphone.radiowaves.left.and.right" : "iphone")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                Text(deviceChipText)
+                    .font(.system(size: 13, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundColor(ready ? SignflowPalette.chipReadyText : SignflowPalette.chipText)
+            .padding(.horizontal, 13)
+            .frame(height: 34)
+            .background(
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(ready ? SignflowPalette.chipReadyFill.opacity(0.90) : SignflowPalette.chipFill.opacity(0.86))
+                    ConstellationBackground(active: ready, softness: ready ? 0.90 : 0.45)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(ready ? SignflowPalette.chipReadyBorder : SignflowPalette.chipBorder, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(coordinator.isProbing)
+    }
+
+    private var deviceChipText: String {
+        if let probe = coordinator.probeInfo {
+            return "\(probe.deviceName) · iOS \(probe.productVersion)"
+        }
+        if coordinator.pairingSummary == nil {
+            return "Нет pairing"
+        }
+        if TunnelController.mode == .embeddedPacketTunnel {
+            return "iPhone · Туннель"
+        }
+        return "iPhone · 10.7.0.1"
+    }
+
+    private var autoRefreshChip: some View {
+        let on = coordinator.autoRefreshEnabled
+        return Button {
+            coordinator.updateAutoRefresh(!on)
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: on ? "arrow.triangle.2.circlepath.circle.fill" : "arrow.triangle.2.circlepath")
+                    .font(.system(size: 12, weight: .medium))
+                Text(on ? "Авто: вкл" : "Авто")
+                    .font(.system(size: 13, weight: .medium))
+            }
+            .foregroundColor(on ? SignflowPalette.chipReadyText : SignflowPalette.chipText)
+            .padding(.horizontal, 12)
+            .frame(height: 34)
+            .background(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(on ? SignflowPalette.chipReadyFill.opacity(0.92) : SignflowPalette.chipFill.opacity(0.82))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(on ? SignflowPalette.chipReadyBorder : SignflowPalette.chipBorder, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var setupChecklistCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Первичная настройка")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(SignflowPalette.glassCardText)
+
+            setupRow(
+                done: coordinator.hasVaultSession,
+                title: "Apple ID",
+                detail: coordinator.accountEmail ?? "Войдите для выпуска сертификата"
+            ) {
+                coordinator.activeSheet = .account
+            }
+
+            setupRow(
+                done: coordinator.pairingSummary != nil,
+                title: "Файл .mobiledevicepairing",
+                detail: coordinator.pairingSummary?.udid ?? "Импортируйте один раз из ПК Signflow"
+            ) {
+                coordinator.activeSheet = .settings
+            }
+
+            setupRow(
+                done: !coordinator.ipaItems.isEmpty,
+                title: "Приложения IPA",
+                detail: coordinator.ipaItems.isEmpty ? "Выберите один или несколько .ipa" : "Готово файлов: \(coordinator.ipaItems.count)"
+            ) {
+                showFileImporter = true
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(SignflowPalette.glassCardFill.opacity(0.88))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(SignflowPalette.glassCardBorder, lineWidth: 1)
+        )
+    }
+
+    private func setupRow(done: Bool, title: String, detail: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                Image(systemName: done ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 16))
+                    .foregroundColor(done ? SignflowPalette.feedbackOk : SignflowPalette.glassCardSubtext)
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundColor(SignflowPalette.glassCardText)
+                    Text(detail)
+                        .font(.system(size: 12))
+                        .foregroundColor(SignflowPalette.glassCardSubtext)
+                        .lineLimit(1)
                 }
 
                 Spacer()
 
-                HStack(spacing: 12) {
-                    Button("Импорт Pairing") {
-                        showFileImporter = true
-                    }
-                    .buttonStyle(.bordered)
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(SignflowPalette.glassCardSubtext)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
 
-                    Button("Настройка сеанса") {
-                        showSetupSheet = true
-                    }
-                    .buttonStyle(.bordered)
-                }
-            }
-            .padding()
-            .navigationTitle("SignflowRefresh")
-            .sheet(isPresented: $showSetupSheet) {
-                SessionSetupView()
-                    .environmentObject(coordinator)
-            }
-            .fileImporter(
-                isPresented: $showFileImporter,
-                allowedContentTypes: [UTType.data]
-            ) { result in
-                if case let .success(url) = result, url.startAccessingSecurityScopedResource() {
-                    defer { url.stopAccessingSecurityScopedResource() }
-                    let dst = KeychainStore.pairingFileURL
-                    try? FileManager.default.removeItem(at: dst)
-                    try? FileManager.default.copyItem(at: url, to: dst)
-                    coordinator.refreshLocalInventory()
+    private var ipaSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if coordinator.ipaItems.isEmpty {
+                emptyIpaCard
+            } else {
+                ForEach(coordinator.ipaItems) { ipa in
+                    ipaCard(ipa)
                 }
             }
         }
     }
+
+    private var emptyIpaCard: some View {
+        HStack(spacing: 14) {
+            IpaParcelIcon(size: 38)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Нет добавленных IPA")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(SignflowPalette.glassCardText)
+                Text("Нажмите «Добавить IPA», чтобы обновлять подпись на 7 дней прямо с телефона.")
+                    .font(.system(size: 12))
+                    .foregroundColor(SignflowPalette.glassCardSubtext)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(SignflowPalette.glassCardFill.opacity(0.84))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(SignflowPalette.glassCardBorder, lineWidth: 1)
+        )
+    }
+
+    private func ipaCard(_ ipa: IpaMetadata) -> some View {
+        let record = coordinator.persistedState.recordsByFile[ipa.fileName]
+        let badge = LocalStore.expiryBadge(for: record)
+
+        return HStack(spacing: 12) {
+            IpaParcelIcon(size: 38)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(ipa.name)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(SignflowPalette.glassCardText)
+                    .lineLimit(1)
+
+                Text(ipa.fileName)
+                    .font(.system(size: 12))
+                    .foregroundColor(SignflowPalette.glassCardSubtext)
+                    .lineLimit(1)
+
+                HStack(spacing: 6) {
+                    Text("\(ipa.version)\(ipa.build.isEmpty ? "" : " (\(ipa.build))")")
+                        .font(.system(size: 11))
+                        .foregroundColor(SignflowPalette.glassCardSubtext)
+
+                    Text(badge.text)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(badge.isWarning ? SignflowPalette.feedbackError : SignflowPalette.feedbackOk)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(Color.white.opacity(0.10))
+                        )
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                Task { await coordinator.refreshSingleIpa(ipa) }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(SignflowPalette.glassCardText)
+                    .frame(width: 34, height: 34)
+                    .background(Circle().fill(Color.white.opacity(0.10)))
+            }
+            .buttonStyle(.plain)
+            .disabled(coordinator.isRefreshing)
+            .accessibilityLabel("Обновить \(ipa.name)")
+
+            Button {
+                pendingDeleteIpa = ipa
+            } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(SignflowPalette.glassCardSubtext)
+                    .frame(width: 32, height: 32)
+            }
+            .buttonStyle(.plain)
+            .disabled(coordinator.isRefreshing)
+            .accessibilityLabel("Удалить \(ipa.name)")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(SignflowPalette.glassCardFill.opacity(0.88))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(SignflowPalette.glassCardBorder, lineWidth: 1)
+        )
+    }
 }
 
-private struct SessionSetupView: View {
-    @Environment(\.dismiss) private var dismiss
-    @EnvironmentObject private var coordinator: RefreshCoordinator
-    @State private var email = ""
-    @State private var token = ""
-    @State private var adsid = ""
-    @State private var teamId = ""
-    @State private var saveError: String?
+private struct NavPillStyle: ButtonStyle {
+    var compact: Bool = false
 
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section("Учётная запись") {
-                    TextField("Apple ID Email", text: $email)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    SecureField("Xcode Auth Token", text: $token)
-                    TextField("ADSID", text: $adsid)
-                    TextField("Team ID (необязательно)", text: $teamId)
-                }
-                if TunnelController.mode == .externalLoopbackVPN {
-                    Section("Профиль loopback (LocalDevVPN / WireGuard 10.7.0.1)") {
-                        Text(TunnelController.externalLoopbackConfig)
-                            .font(.caption.monospaced())
-                            .textSelection(.enabled)
-                    }
-                }
-                if let saveError {
-                    Text(saveError).foregroundStyle(.red)
-                }
-            }
-            .navigationTitle("Сеанс Signflow")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Закрыть") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Сохранить") {
-                        Task {
-                            do {
-                                try await KeychainStore.saveSession(
-                                    StoredSessionInput(
-                                        email: email.trimmingCharacters(in: .whitespacesAndNewlines),
-                                        token: token.trimmingCharacters(in: .whitespacesAndNewlines),
-                                        duration: 86400,
-                                        expiry: UInt64(Date().timeIntervalSince1970) + 86400,
-                                        adsid: adsid.trimmingCharacters(in: .whitespacesAndNewlines),
-                                        teamId: teamId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                            ? nil
-                                            : teamId.trimmingCharacters(in: .whitespacesAndNewlines),
-                                        anisetteUrl: nil
-                                    )
-                                )
-                                coordinator.refreshLocalInventory()
-                                dismiss()
-                            } catch {
-                                saveError = error.localizedDescription
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .medium))
+            .foregroundColor(FlowTone.nav.fg)
+            .frame(minWidth: compact ? 34 : 0, minHeight: 34)
+            .padding(.horizontal, compact ? 9 : 13)
+            .background(
+                Capsule(style: .continuous)
+                    .fill(FlowTone.nav.bg.opacity(configuration.isPressed ? 0.78 : 0.90))
+            )
+            .overlay(
+                Capsule(style: .continuous)
+                    .stroke(FlowTone.nav.border, lineWidth: 1)
+            )
     }
 }

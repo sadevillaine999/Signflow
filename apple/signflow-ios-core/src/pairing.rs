@@ -72,6 +72,30 @@ fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
     false
 }
 
+fn is_darwin_system_root_symlink(cur: &Path) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let Some(expected_tail) = (match cur.to_str() {
+            Some("/var") => Some("private/var"),
+            Some("/tmp") => Some("private/tmp"),
+            Some("/etc") => Some("private/etc"),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let Ok(target) = std::fs::read_link(cur) else {
+            return false;
+        };
+        let target_str = target.to_string_lossy();
+        target_str == expected_tail || target_str.trim_start_matches('/') == expected_tail
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = cur;
+        false
+    }
+}
+
 pub(crate) fn reject_symlinks_along_path(path: &Path) -> Result<(), Report> {
     if path.as_os_str().is_empty() {
         bail!("empty path");
@@ -81,7 +105,7 @@ pub(crate) fn reject_symlinks_along_path(path: &Path) -> Result<(), Report> {
         cur.push(comp.as_os_str());
         match std::fs::symlink_metadata(&cur) {
             Ok(meta) => {
-                if is_reparse_or_symlink(&meta) {
+                if is_reparse_or_symlink(&meta) && !is_darwin_system_root_symlink(&cur) {
                     bail!("symlinks and reparse points are not allowed");
                 }
             }

@@ -1,28 +1,28 @@
 use crate::{
+    auth::{ensure_global_providers, validate_anisette_url},
     lockdown::{LOCKDOWND_PORT, LoopbackLockdown, parse_loopback_ip},
     pairing::{ParsedPairing, reject_symlinks_along_path},
     vault::{StoredAccountSession, decode_key_b64, open_bytes},
 };
 use isideload::{
-    anisette::remote_v3::{DEFAULT_ANISETTE_V3_URL, RemoteV3AnisetteProvider},
+    anisette::remote_v3::RemoteV3AnisetteProvider,
     auth::apple_account::{AppToken, AppleAccount},
-    dev::developer_session::DeveloperSession,
+    dev::{developer_session::DeveloperSession, devices::DevicesApi, teams::TeamsApi},
     sideload::{SideloaderBuilder, TeamSelection, builder::MaxCertsBehavior},
     util::{
         callbacks::{ExtensionsBehaviorCallbackBox, MaxCertsCallbackBox},
         fs_storage::FsStorage,
     },
 };
+use plist::Value as Plist;
 use rootcause::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
     path::{Path, PathBuf},
-    sync::Once,
+    time::{SystemTime, UNIX_EPOCH},
 };
 use zeroize::Zeroizing;
 
-static INIT_ISIDELOAD: Once = Once::new();
-static INIT_RUSTLS: Once = Once::new();
 const MAX_REFRESH_IPAS: usize = 32;
 
 fn default_lockdown_port() -> u16 {
@@ -57,8 +57,12 @@ impl std::fmt::Debug for RefreshConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefreshedItem {
     pub ipa_path: String,
+    #[serde(default)]
+    pub bundle_id: String,
     pub status: String,
     pub detail: String,
+    #[serde(default)]
+    pub refreshed_at_unix: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,28 +73,21 @@ pub struct RefreshOutcome {
     pub failed: Vec<RefreshedItem>,
 }
 
-fn ensure_global_providers() {
-    INIT_RUSTLS.call_once(|| {
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    });
-    INIT_ISIDELOAD.call_once(|| {
-        let _ = isideload::init();
-    });
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
-fn validate_anisette_url(raw: Option<&str>) -> Result<&str, Report> {
-    let url = raw
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(DEFAULT_ANISETTE_V3_URL);
-    if !url.starts_with("https://")
-        || url.len() > 256
-        || url.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+fn read_signed_bundle_id(signed_app_dir: &Path) -> String {
+    let info_path = signed_app_dir.join("Info.plist");
+    if let Ok(Plist::Dictionary(dict)) = plist::from_file(&info_path)
+        && let Some(id) = dict.get("CFBundleIdentifier").and_then(Plist::as_string)
     {
-        bail!("invalid anisette HTTPS URL");
+        return id.to_owned();
     }
-    Ok(url)
+    String::new()
 }
 
 fn validate_ipa_path(raw: &str) -> Result<PathBuf, Report> {
@@ -150,6 +147,7 @@ pub async fn refresh_configured_apps(config: &RefreshConfig) -> Result<RefreshOu
     let mut lockdown =
         LoopbackLockdown::connect_loopback(&config.loopback_host, config.lockdown_port, &pairing)
             .await?;
+    let probe = lockdown.probe_device_info().await?;
     let installed_apps = lockdown.list_installed_user_apps().await?;
     let installed_before = installed_apps.len();
 
@@ -167,7 +165,7 @@ pub async fn refresh_configured_apps(config: &RefreshConfig) -> Result<RefreshOu
         .anisette_provider(provider)
         .build()
         .await?;
-    let dev = DeveloperSession::new(
+    let mut dev = DeveloperSession::new(
         AppToken {
             token: session.token.clone(),
             duration: session.duration,
@@ -179,6 +177,27 @@ pub async fn refresh_configured_apps(config: &RefreshConfig) -> Result<RefreshOu
     );
     drop(account);
 
+    let teams = dev.list_teams().await?;
+    let team = if let Some(expected_team) = session.team_id.as_deref().filter(|s| !s.is_empty()) {
+        teams
+            .into_iter()
+            .find(|t| t.team_id == expected_team)
+            .ok_or_else(|| report!("signed-in Apple Developer team does not match saved session"))?
+    } else {
+        teams
+            .into_iter()
+            .next()
+            .ok_or_else(|| report!("Apple ID account has no developer teams"))?
+    };
+
+    let device_name = if probe.device_name.trim().is_empty() {
+        "iPhone"
+    } else {
+        probe.device_name.as_str()
+    };
+    dev.ensure_device_registered(&team, device_name, pairing.udid(), None)
+        .await?;
+
     let mut loader = SideloaderBuilder::<MaxCertsCallbackBox, ExtensionsBehaviorCallbackBox>::new(
         dev,
         session.email.clone(),
@@ -189,14 +208,6 @@ pub async fn refresh_configured_apps(config: &RefreshConfig) -> Result<RefreshOu
     .team_selection(TeamSelection::First)
     .max_certs_behavior(MaxCertsBehavior::Error)
     .build();
-
-    let team = loader.get_team().await?;
-    if let Some(expected_team) = session.team_id.as_deref()
-        && !expected_team.is_empty()
-        && team.team_id != expected_team
-    {
-        bail!("signed-in Apple Developer team does not match saved session");
-    }
 
     let mut refreshed = Vec::new();
     let mut failed = Vec::new();
@@ -210,25 +221,54 @@ pub async fn refresh_configured_apps(config: &RefreshConfig) -> Result<RefreshOu
             Err(err) => {
                 failed.push(RefreshedItem {
                     ipa_path: label,
+                    bundle_id: String::new(),
                     status: "sign_failed".into(),
                     detail: format!("{err:#}"),
+                    refreshed_at_unix: unix_now_secs(),
                 });
                 continue;
             }
         };
-        match lockdown.stage_and_install_app(signed.path()).await {
+        let bundle_id = read_signed_bundle_id(signed.path());
+        let first_try = lockdown.stage_and_install_app(signed.path()).await;
+        let final_try = match first_try {
+            Ok(()) => Ok(()),
+            Err(first_err) => {
+                // Reconnect once if loopback lockdown socket reset mid-batch; do not mask explicit device rejection.
+                let msg = format!("{first_err:#}");
+                if msg.contains("device rejected installation:") {
+                    Err(first_err)
+                } else if let Ok(reconnected) = LoopbackLockdown::connect_loopback(
+                    &config.loopback_host,
+                    config.lockdown_port,
+                    &pairing,
+                )
+                .await
+                {
+                    lockdown = reconnected;
+                    lockdown.stage_and_install_app(signed.path()).await
+                } else {
+                    Err(first_err)
+                }
+            }
+        };
+        match final_try {
             Ok(()) => {
                 refreshed.push(RefreshedItem {
                     ipa_path: label,
+                    bundle_id,
                     status: "installed".into(),
-                    detail: "re-signed and installed over loopback".into(),
+                    detail: "Переподписано и установлено через локальный туннель".into(),
+                    refreshed_at_unix: unix_now_secs(),
                 });
             }
             Err(err) => {
                 failed.push(RefreshedItem {
                     ipa_path: label,
+                    bundle_id,
                     status: "install_failed".into(),
                     detail: format!("{err:#}"),
+                    refreshed_at_unix: unix_now_secs(),
                 });
             }
         }

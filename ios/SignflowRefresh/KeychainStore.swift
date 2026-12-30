@@ -50,6 +50,13 @@ enum KeychainStore {
         return docs.appendingPathComponent("pairing.mobiledevicepairing", isDirectory: false)
     }
 
+    static var isideloadStorageURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let url = appSupport.appendingPathComponent("SignflowRefresh/isideload", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
     static func getOrCreateMasterKeyBase64() throws -> String {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -116,8 +123,53 @@ enum KeychainStore {
         return (keyB64, env.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
+    static func loadSession() async throws -> StoredSessionInput {
+        let (keyB64, envelope) = try loadSealedEnvelope()
+        let opened = try await CoreBridge.vaultOpen(keyB64: keyB64, aad: vaultAAD, envelope: envelope)
+        guard let data = opened.plaintextJson.data(using: .utf8) else {
+            throw CoreBridgeError.invalidUtf8
+        }
+        return try JSONDecoder().decode(StoredSessionInput.self, from: data)
+    }
+
     static func hasSavedSession() -> Bool {
         FileManager.default.fileExists(atPath: vaultFileURL.path)
+    }
+
+    static func hasPairingFile() -> Bool {
+        FileManager.default.fileExists(atPath: pairingFileURL.path)
+    }
+
+    @discardableResult
+    static func importPairing(from sourceURL: URL) async throws -> PairingSummary {
+        let accessed = sourceURL.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                sourceURL.stopAccessingSecurityScopedResource()
+            }
+        }
+        let values = try sourceURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values.isRegularFile != false else {
+            throw CoreBridgeError.nativeError("Выберите корректный файл .mobiledevicepairing.")
+        }
+        let rawData = try Data(contentsOf: sourceURL)
+        guard !rawData.isEmpty, rawData.count <= 2 * 1024 * 1024 else {
+            throw CoreBridgeError.nativeError("Файл pairing пустой или слишком большой.")
+        }
+        let docs = pairingFileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: docs, withIntermediateDirectories: true)
+        let tmpURL = docs.appendingPathComponent(".pairing.\(UUID().uuidString).tmp", isDirectory: false)
+        defer { try? FileManager.default.removeItem(at: tmpURL) }
+
+        try rawData.write(to: tmpURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        let summary = try await CoreBridge.validatePairing(path: tmpURL.path)
+
+        if FileManager.default.fileExists(atPath: pairingFileURL.path) {
+            let _ = try FileManager.default.replaceItemAt(pairingFileURL, withItemAt: tmpURL)
+        } else {
+            try FileManager.default.moveItem(at: tmpURL, to: pairingFileURL)
+        }
+        return summary
     }
 
     static func clearSession() {

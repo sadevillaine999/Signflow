@@ -18,6 +18,7 @@ use tokio::{
     fs::File,
     io::AsyncReadExt,
     net::TcpStream,
+    task::JoinHandle,
     time::{Instant, timeout},
 };
 use tokio_rustls::TlsConnector;
@@ -33,6 +34,60 @@ const INSTALL_TOTAL_DEADLINE: Duration = Duration::from_secs(300);
 const AFC_UPLOAD_CHUNK_BYTES: usize = 256 * 1024;
 const MAX_BUNDLE_FILES: usize = 10_000;
 const MAX_BUNDLE_DEPTH: usize = 16;
+pub(crate) const HEARTBEAT_SERVICE: &str = "com.apple.mobile.heartbeat";
+const HEARTBEAT_INIT_TIMEOUT: Duration = Duration::from_secs(4);
+const HEARTBEAT_DEFAULT_WAIT: Duration = Duration::from_secs(45);
+
+pub(crate) struct HeartbeatGuard {
+    task: JoinHandle<()>,
+}
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl HeartbeatGuard {
+    pub(crate) async fn start(mut stream: Idevice) -> Result<Self, Report> {
+        let first = read_plist_frame_limit(&mut stream, HEARTBEAT_INIT_TIMEOUT, MAX_FRAME_BYTES).await?;
+        if first.get("Command").and_then(Plist::as_string) != Some("Marco") {
+            bail!("unexpected heartbeat initial frame");
+        }
+        let mut wait_limit = first
+            .get("Interval")
+            .and_then(Plist::as_unsigned_integer)
+            .map_or(HEARTBEAT_DEFAULT_WAIT, |secs| {
+                Duration::from_secs(secs.clamp(5, 60).saturating_mul(3))
+            });
+        let mut polo = Dictionary::new();
+        polo.insert("Command".into(), "Polo".into());
+        send_plist_frame(&mut stream, &polo, IO_DEADLINE).await?;
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok(msg) = read_plist_frame_limit(&mut stream, wait_limit, MAX_FRAME_BYTES).await
+                else {
+                    break;
+                };
+                if let Some(secs) = msg.get("Interval").and_then(Plist::as_unsigned_integer) {
+                    wait_limit = Duration::from_secs(secs.clamp(5, 60).saturating_mul(3));
+                }
+                match msg.get("Command").and_then(Plist::as_string) {
+                    Some("Marco") => {
+                        let mut reply = Dictionary::new();
+                        reply.insert("Command".into(), "Polo".into());
+                        if send_plist_frame(&mut stream, &reply, IO_DEADLINE).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some("SleepyTime") => break,
+                    _ => {}
+                }
+            }
+        });
+        Ok(Self { task })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LoopbackProbeInfo {
@@ -149,6 +204,7 @@ pub struct LoopbackLockdown {
     session_id: Option<String>,
     tls_cfg: Arc<ClientConfig>,
     lockdown: Idevice,
+    _heartbeat: Option<HeartbeatGuard>,
 }
 
 impl LoopbackLockdown {
@@ -196,6 +252,7 @@ impl LoopbackLockdown {
             session_id,
             tls_cfg,
             lockdown,
+            _heartbeat: None,
         })
     }
 
@@ -237,7 +294,7 @@ impl LoopbackLockdown {
         })
     }
 
-    pub async fn start_pinned_service(&mut self, service_name: &str) -> Result<Idevice, Report> {
+    async fn start_pinned_service_raw(&mut self, service_name: &str) -> Result<Idevice, Report> {
         let mut req = Dictionary::new();
         req.insert("Label".into(), Plist::String(ParsedPairing::label().into()));
         req.insert("Request".into(), Plist::String("StartService".into()));
@@ -261,12 +318,41 @@ impl LoopbackLockdown {
         upgrade_pinned_tls(raw, &self.tls_cfg).await
     }
 
+    async fn ensure_heartbeat(&mut self) {
+        if self._heartbeat.is_some() {
+            return;
+        }
+        if let Ok(stream) = self.start_pinned_service_raw(HEARTBEAT_SERVICE).await
+            && let Ok(guard) = HeartbeatGuard::start(stream).await
+        {
+            self._heartbeat = Some(guard);
+        }
+    }
+
+    pub async fn start_pinned_service(&mut self, service_name: &str) -> Result<Idevice, Report> {
+        if service_name != HEARTBEAT_SERVICE {
+            self.ensure_heartbeat().await;
+        }
+        self.start_pinned_service_raw(service_name).await
+    }
+
     pub async fn list_installed_user_apps(&mut self) -> Result<Vec<InstalledAppInfo>, Report> {
         let mut stream = self
             .start_pinned_service(&InstallationProxyClient::service_name())
             .await?;
         let mut opts = Dictionary::new();
         opts.insert("ApplicationType".into(), Plist::String("User".into()));
+        opts.insert(
+            "ReturnAttributes".into(),
+            Plist::Array(vec![
+                "CFBundleIdentifier".into(),
+                "CFBundleDisplayName".into(),
+                "CFBundleName".into(),
+                "CFBundleExecutable".into(),
+                "CFBundleShortVersionString".into(),
+                "CFBundleVersion".into(),
+            ]),
+        );
         let mut req = Dictionary::new();
         req.insert("Command".into(), Plist::String("Lookup".into()));
         req.insert("ClientOptions".into(), Plist::Dictionary(opts));
@@ -343,44 +429,52 @@ impl LoopbackLockdown {
                     && s.ends_with(".app")
             })
             .ok_or_else(|| report!("invalid signed .app bundle directory name"))?;
-        let remote_root = format!("PublicStaging/{dir_name}");
+        let remote_root = format!(
+            "PublicStaging/SignflowRefresh-{}-{dir_name}",
+            uuid::Uuid::new_v4().simple()
+        );
 
         let afc_stream = self
             .start_pinned_service(&AfcClient::service_name())
             .await?;
         let mut afc = AfcClient::new(afc_stream);
-        upload_bundle_dir(&mut afc, signed_app_dir, &remote_root).await?;
+        let install_res = async {
+            upload_bundle_dir(&mut afc, signed_app_dir, &remote_root).await?;
 
-        let mut inst_stream = self
-            .start_pinned_service(&InstallationProxyClient::service_name())
-            .await?;
-        let mut opts = Dictionary::new();
-        opts.insert("PackageType".into(), Plist::String("Developer".into()));
-        let mut req = Dictionary::new();
-        req.insert("Command".into(), Plist::String("Install".into()));
-        req.insert("PackagePath".into(), Plist::String(remote_root));
-        req.insert("ClientOptions".into(), Plist::Dictionary(opts));
-        send_plist_frame(&mut inst_stream, &req, IO_DEADLINE).await?;
+            let mut inst_stream = self
+                .start_pinned_service(&InstallationProxyClient::service_name())
+                .await?;
+            let mut opts = Dictionary::new();
+            opts.insert("PackageType".into(), Plist::String("Developer".into()));
+            let mut req = Dictionary::new();
+            req.insert("Command".into(), Plist::String("Install".into()));
+            req.insert("PackagePath".into(), Plist::String(remote_root.clone()));
+            req.insert("ClientOptions".into(), Plist::Dictionary(opts));
+            send_plist_frame(&mut inst_stream, &req, IO_DEADLINE).await?;
 
-        let deadline = Instant::now() + INSTALL_TOTAL_DEADLINE;
-        for _ in 0..MAX_INSTALL_FRAMES {
-            let rem = deadline.saturating_duration_since(Instant::now());
-            if rem.is_zero() {
-                bail!("loopback install confirmation timed out");
+            let deadline = Instant::now() + INSTALL_TOTAL_DEADLINE;
+            for _ in 0..MAX_INSTALL_FRAMES {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    bail!("loopback install confirmation timed out");
+                }
+                let reply = read_plist_frame_limit(&mut inst_stream, rem, MAX_FRAME_BYTES).await?;
+                if proxy_has_error(&reply) {
+                    let err_name = reply
+                        .get("Error")
+                        .and_then(Plist::as_string)
+                        .unwrap_or("InstallRejected");
+                    bail!("device rejected installation: {err_name}");
+                }
+                if reply.get("Status").and_then(Plist::as_string) == Some("Complete") {
+                    return Ok(());
+                }
             }
-            let reply = read_plist_frame_limit(&mut inst_stream, rem, MAX_FRAME_BYTES).await?;
-            if proxy_has_error(&reply) {
-                let err_name = reply
-                    .get("Error")
-                    .and_then(Plist::as_string)
-                    .unwrap_or("InstallRejected");
-                bail!("device rejected installation: {err_name}");
-            }
-            if reply.get("Status").and_then(Plist::as_string) == Some("Complete") {
-                return Ok(());
-            }
+            bail!("installation proxy exceeded status frame limit")
         }
-        bail!("installation proxy exceeded status frame limit")
+        .await;
+        let _ = timeout(IO_DEADLINE, afc.remove_all(&remote_root)).await;
+        install_res
     }
 
     pub async fn close(mut self) {
@@ -391,6 +485,7 @@ impl LoopbackLockdown {
             req.insert("SessionID".into(), Plist::String(sid.clone()));
         }
         let _ = send_plist_frame(&mut self.lockdown, &req, Duration::from_secs(2)).await;
+        drop(self._heartbeat.take());
     }
 }
 

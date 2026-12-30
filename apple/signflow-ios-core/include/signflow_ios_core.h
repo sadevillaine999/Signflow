@@ -30,7 +30,15 @@ SignflowFfiResult signflow_probe_loopback(
     uint16_t port,
     const char *pairing_path_utf8
 );
+SignflowFfiResult signflow_list_installed_apps(
+    const char *host_utf8,
+    uint16_t port,
+    const char *pairing_path_utf8
+);
 SignflowFfiResult signflow_refresh_apps(const char *config_json_utf8);
+SignflowFfiResult signflow_auth_start(const char *request_json_utf8);
+SignflowFfiResult signflow_auth_respond(const char *request_json_utf8);
+int32_t signflow_auth_cancel(uint64_t handle);
 void signflow_free_result(SignflowFfiResult result);
 
 #ifdef __cplusplus

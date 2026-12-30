@@ -1,4 +1,5 @@
 use crate::{
+    auth::{AuthRespondRequest, AuthStartRequest, auth_cancel, auth_respond, auth_start, runtime as auth_runtime},
     lockdown::LoopbackLockdown,
     pairing::ParsedPairing,
     refresh::{RefreshConfig, refresh_configured_apps},
@@ -137,10 +138,7 @@ pub unsafe extern "C" fn signflow_probe_loopback(
         let host = unsafe { read_cstr(host_utf8, "host_utf8")? };
         let pairing_path = unsafe { read_cstr(pairing_path_utf8, "pairing_path_utf8")? };
         let pairing = ParsedPairing::from_file(Path::new(pairing_path))?;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("failed to build async runtime")?;
+        let rt = auth_runtime()?;
         let info = rt.block_on(async {
             let mut client = LoopbackLockdown::connect_loopback(host, port, &pairing).await?;
             let probe = client.probe_device_info().await?;
@@ -148,6 +146,31 @@ pub unsafe extern "C" fn signflow_probe_loopback(
             Ok::<_, Report>(probe)
         })?;
         serde_json::to_string(&info).map_err(|e| report!("JSON encode failed: {e}").into_dynamic())
+    })
+}
+
+/// Lists user-installed applications over loopback `installation_proxy`.
+///
+/// # Safety
+/// String pointers must be valid NUL-terminated UTF-8 C strings; caller frees the result via `signflow_free_result`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn signflow_list_installed_apps(
+    host_utf8: *const c_char,
+    port: u16,
+    pairing_path_utf8: *const c_char,
+) -> SignflowFfiResult {
+    run_ffi(|| {
+        let host = unsafe { read_cstr(host_utf8, "host_utf8")? };
+        let pairing_path = unsafe { read_cstr(pairing_path_utf8, "pairing_path_utf8")? };
+        let pairing = ParsedPairing::from_file(Path::new(pairing_path))?;
+        let rt = auth_runtime()?;
+        let apps = rt.block_on(async {
+            let mut client = LoopbackLockdown::connect_loopback(host, port, &pairing).await?;
+            let list = client.list_installed_user_apps().await?;
+            client.close().await;
+            Ok::<_, Report>(list)
+        })?;
+        serde_json::to_string(&apps).map_err(|e| report!("JSON encode failed: {e}").into_dynamic())
     })
 }
 
@@ -163,14 +186,53 @@ pub unsafe extern "C" fn signflow_refresh_apps(
         let cfg_str = unsafe { read_cstr(config_json_utf8, "config_json_utf8")? };
         let cfg: RefreshConfig =
             serde_json::from_str(cfg_str).context("invalid refresh config JSON")?;
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .context("failed to build async runtime")?;
+        let rt = auth_runtime()?;
         let outcome = rt.block_on(refresh_configured_apps(&cfg))?;
         serde_json::to_string(&outcome)
             .map_err(|e| report!("JSON encode failed: {e}").into_dynamic())
     })
+}
+
+/// Begins interactive Apple ID login, returning either a 2FA challenge handle or ready credentials + teams.
+///
+/// # Safety
+/// `request_json_utf8` must be a valid NUL-terminated UTF-8 C string; caller frees the result via `signflow_free_result`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn signflow_auth_start(request_json_utf8: *const c_char) -> SignflowFfiResult {
+    run_ffi(|| {
+        let req_str = unsafe { read_cstr(request_json_utf8, "request_json_utf8")? };
+        let req: AuthStartRequest =
+            serde_json::from_str(req_str).context("invalid auth start JSON")?;
+        let step = auth_start(req)?;
+        serde_json::to_string(&step).map_err(|e| report!("JSON encode failed: {e}").into_dynamic())
+    })
+}
+
+/// Advances an in-flight Apple ID 2FA login handle (code submission, SMS dispatch, resend, or abort).
+///
+/// # Safety
+/// `request_json_utf8` must be a valid NUL-terminated UTF-8 C string; caller frees the result via `signflow_free_result`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn signflow_auth_respond(
+    request_json_utf8: *const c_char,
+) -> SignflowFfiResult {
+    run_ffi(|| {
+        let req_str = unsafe { read_cstr(request_json_utf8, "request_json_utf8")? };
+        let req: AuthRespondRequest =
+            serde_json::from_str(req_str).context("invalid auth respond JSON")?;
+        let step = auth_respond(req)?;
+        serde_json::to_string(&step).map_err(|e| report!("JSON encode failed: {e}").into_dynamic())
+    })
+}
+
+/// Cancels an active Apple ID 2FA session handle, returning 1 if removed or 0 otherwise.
+#[unsafe(no_mangle)]
+pub extern "C" fn signflow_auth_cancel(handle: u64) -> i32 {
+    if catch_unwind(|| i32::from(auth_cancel(handle))).unwrap_or(0) != 0 {
+        1
+    } else {
+        0
+    }
 }
 
 /// Frees buffers allocated in a `SignflowFfiResult`.

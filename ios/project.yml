@@ -31,6 +31,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.signflow.refresh
         PRODUCT_NAME: SignflowRefresh
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_ENTITLEMENTS: SignflowRefresh/SignflowRefresh.entitlements
         SWIFT_OBJC_BRIDGING_HEADER: SignflowRefresh/SignflowRefresh-Bridging-Header.h
         OTHER_LDFLAGS:
@@ -42,6 +43,15 @@ targets:
           - "SystemConfiguration"
           - "-framework"
           - "CoreFoundation"
+          - "-framework"
+          - "CFNetwork"
+          - "-framework"
+          - "BackgroundTasks"
+          - "-framework"
+          - "Compression"
+          - "-lresolv"
+          - "-liconv"
+          - "-lz"
 
   SignflowRefreshFull:
     type: application
@@ -60,6 +70,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.signflow.refresh.full
         PRODUCT_NAME: SignflowRefreshFull
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_ENTITLEMENTS: SignflowRefresh/SignflowRefresh-Full.entitlements
         SWIFT_OBJC_BRIDGING_HEADER: SignflowRefresh/SignflowRefresh-Bridging-Header.h
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "SIGNFLOW_EMBEDDED_TUNNEL"
@@ -74,6 +85,15 @@ targets:
           - "SystemConfiguration"
           - "-framework"
           - "CoreFoundation"
+          - "-framework"
+          - "CFNetwork"
+          - "-framework"
+          - "BackgroundTasks"
+          - "-framework"
+          - "Compression"
+          - "-lresolv"
+          - "-liconv"
+          - "-lz"
 
   SignflowTunnel:
     type: app-extension

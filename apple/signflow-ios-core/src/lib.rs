@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod ffi;
 pub mod lockdown;
 pub mod pairing;
@@ -252,8 +253,13 @@ mod tests {
                         }
                     }
                     Some("StartService") => {
-                        reply.insert("Port".into(), (proxy_port as u64).into());
-                        reply.insert("EnableServiceSSL".into(), true.into());
+                        let service = msg.get("Service").and_then(|v| v.as_string());
+                        if service == Some("com.apple.mobile.installation_proxy") {
+                            reply.insert("Port".into(), (proxy_port as u64).into());
+                            reply.insert("EnableServiceSSL".into(), true.into());
+                        } else {
+                            reply.insert("Error".into(), "InvalidService".into());
+                        }
                     }
                     Some("StopSession") => {
                         reply.insert("Status".into(), "Success".into());
@@ -340,5 +346,118 @@ mod tests {
         unsafe { signflow_free_result(opened) };
 
         let _ = decode_key_b64(&STANDARD.encode([0x7Au8; 32])).unwrap();
+    }
+
+    #[test]
+    fn q5_reject_symlinks_blocks_nested_symlink_and_allows_tempdir() {
+        use crate::pairing::reject_symlinks_along_path;
+        let dir = TempDir::new().unwrap();
+        let plain = dir.path().join("plain.txt");
+        std::fs::write(&plain, b"ok").unwrap();
+        reject_symlinks_along_path(&plain).expect("plain path under TempDir must pass");
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target_dir");
+            std::fs::create_dir(&target).unwrap();
+            let link = dir.path().join("evil_link");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let nested = link.join("child.ipa");
+            assert!(
+                reject_symlinks_along_path(&nested).is_err(),
+                "nested user symlink must be rejected even on Darwin"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn q6_loopback_heartbeat_guard_responds_marco_polo_and_aborts_on_drop() {
+        use crate::lockdown::HeartbeatGuard;
+        use idevice::Idevice;
+
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+
+        let server = tokio::spawn(async move {
+            let mut m1 = Dictionary::new();
+            m1.insert("Command".into(), "Marco".into());
+            m1.insert("Interval".into(), 10u64.into());
+            assert!(write_frame(&mut server_io, &m1).await);
+            let p1 = read_frame(&mut server_io).await.expect("first Polo reply");
+            assert_eq!(p1.get("Command").and_then(Plist::as_string), Some("Polo"));
+
+            let mut m2 = Dictionary::new();
+            m2.insert("Command".into(), "Marco".into());
+            assert!(write_frame(&mut server_io, &m2).await);
+            let p2 = read_frame(&mut server_io).await.expect("second Polo reply");
+            assert_eq!(p2.get("Command").and_then(Plist::as_string), Some("Polo"));
+
+            read_frame(&mut server_io).await
+        });
+
+        let guard = HeartbeatGuard::start(Idevice::new(Box::new(client_io), "SignflowRefresh"))
+            .await
+            .expect("heartbeat handshake must succeed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(guard);
+
+        let after = timeout(Duration::from_secs(2), server).await.unwrap().unwrap();
+        assert!(after.is_none(), "dropping HeartbeatGuard must terminate peer stream");
+    }
+
+    #[test]
+    fn q7_auth_ffi_rejects_null_bad_handle_invalid_2fa_code_and_non_https_anisette() {
+        use crate::ffi::{signflow_auth_cancel, signflow_auth_respond, signflow_auth_start};
+
+        let r_null = unsafe { signflow_auth_start(ptr::null()) };
+        assert_eq!(r_null.ok, 0);
+        unsafe { signflow_free_result(r_null) };
+
+        let bad_url = CString::new(
+            r#"{"email":"a@b.c","password":"secret","storage_dir":".","anisette_url":"http://insecure.example"}"#,
+        )
+        .unwrap();
+        let r_url = unsafe { signflow_auth_start(bad_url.as_ptr()) };
+        assert_eq!(r_url.ok, 0);
+        unsafe { signflow_free_result(r_url) };
+
+        let bad_code = CString::new(r#"{"handle":999,"action":"submit_code","code":"12ab"}"#).unwrap();
+        let r_code = unsafe { signflow_auth_respond(bad_code.as_ptr()) };
+        assert_eq!(r_code.ok, 0);
+        unsafe { signflow_free_result(r_code) };
+
+        let missing_handle =
+            CString::new(r#"{"handle":999999,"action":"submit_code","code":"123456"}"#).unwrap();
+        let r_missing = unsafe { signflow_auth_respond(missing_handle.as_ptr()) };
+        assert_eq!(r_missing.ok, 0);
+        unsafe { signflow_free_result(r_missing) };
+
+        assert_eq!(signflow_auth_cancel(999_999), 0);
+    }
+
+    #[tokio::test]
+    async fn q8_refresh_config_rejects_empty_and_non_ipa_and_non_loopback() {
+        use crate::refresh::{RefreshConfig, refresh_configured_apps};
+
+        let base = RefreshConfig {
+            loopback_host: "10.7.0.1".into(),
+            lockdown_port: 62078,
+            pairing_path: "missing.mobiledevicepairing".into(),
+            vault_key_b64: STANDARD.encode([0x11u8; 32]),
+            vault_aad: "aad".into(),
+            sealed_account_envelope: "env".into(),
+            storage_dir: ".".into(),
+            ipa_paths: Vec::new(),
+            anisette_url: None,
+        };
+        assert!(refresh_configured_apps(&base).await.is_err());
+
+        let mut remote = base.clone();
+        remote.loopback_host = "192.168.1.50".into();
+        remote.ipa_paths = vec!["app.ipa".into()];
+        assert!(refresh_configured_apps(&remote).await.is_err());
+
+        let mut non_ipa = base;
+        non_ipa.ipa_paths = vec!["not_an_ipa.txt".into()];
+        assert!(refresh_configured_apps(&non_ipa).await.is_err());
     }
 }
