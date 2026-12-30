@@ -1,0 +1,48 @@
+name: Publish Windows Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Signflow.exe and generate SHA256SUMS.txt
+        run: |
+          test -f Signflow.exe
+          sha256sum Signflow.exe > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || 'latest' }}
+        run: |
+          NOTES_FILE="$(mktemp)"
+          cat <<'EOF' > "$NOTES_FILE"
+          Актуальная сборка Signflow для Windows (x64).
+
+          ### Что нового
+          - Встроенная работа с iPhone по USB (`AppleUsbFilter` `MUX1`, `QueryMuxReady`, `usbmuxd`) и Wi-Fi (Bonjour с обходом VPN-маршрутов) — без необходимости держать открытым приложение «Устройства Apple».
+          - Ускоренная потоковая передача IPA на устройство.
+          - Исправлена совместимость с реальными IPA-архивами, содержащими пустые каталоги macOS с режимом `0o100755`.
+          - Встроенный раздел «Устройства» (спаривание, Wi-Fi, режим разработчика, список установленных приложений) и поддержка `SignflowRefresh`.
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" Signflow.exe SHA256SUMS.txt --clobber
+            gh release edit "$TAG" --notes-file "$NOTES_FILE"
+          else
+            gh release create "$TAG" Signflow.exe SHA256SUMS.txt \
+              --title "Signflow $TAG" \
+              --notes-file "$NOTES_FILE" \
+              --latest
+          fi
