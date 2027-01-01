@@ -162,7 +162,7 @@ struct SettingsSheetView: View {
 
     private var automationCard: some View {
         SignflowLightCard {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
                 Toggle(
                     isOn: Binding(
                         get: { coordinator.autoRefreshEnabled },
@@ -173,15 +173,63 @@ struct SettingsSheetView: View {
                         Text("Фоновое автообновление")
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundColor(SignflowPalette.lightHeading)
-                        Text("Планировщик BGAppRefreshTask запускает продление подписи каждые ~12 часов.")
+                        Text("BGAppRefreshTask + BGProcessingTask (на зарядке и по Wi-Fi каждые ~12 ч).")
                             .font(.system(size: 12))
                             .foregroundColor(SignflowPalette.lightMuted)
                     }
                 }
 
-                Text("Для гарантированного обновления без открытия вручную можно добавить автоматизацию в приложении «Команды» (действие Signflow: «Обновить подписи» или URL signflow-refresh://refresh).")
-                    .font(.system(size: 12))
-                    .foregroundColor(SignflowPalette.lightMuted)
+                Divider()
+
+                Toggle(
+                    isOn: Binding(
+                        get: { coordinator.autoRefreshSelf },
+                        set: { coordinator.updateAutoRefreshSelf($0) }
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Автообновлять сам Signflow")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(SignflowPalette.lightHeading)
+                        Text("Переподписывает сам Signflow последним в очереди без добавления своего .ipa.")
+                            .font(.system(size: 12))
+                            .foregroundColor(SignflowPalette.lightMuted)
+                    }
+                }
+
+                Divider()
+
+                Toggle(
+                    isOn: Binding(
+                        get: { coordinator.expiryRemindersEnabled },
+                        set: { coordinator.updateExpiryReminders($0) }
+                    )
+                ) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Напоминания за 24 ч и 3 ч")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(SignflowPalette.lightHeading)
+                        Text("Локальное уведомление, если сертификат скоро истечёт.")
+                            .font(.system(size: 12))
+                            .foregroundColor(SignflowPalette.lightMuted)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Надёжный автозапуск в «Командах» (Shortcuts):")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(SignflowPalette.lightHeading)
+                    Text("1. Откройте «Команды» → «Автоматизация» → «+».\n2. Выберите «Время суток» (например, 03:00) или «Зарядное устройство» → «Немедленный запуск».\n3. Добавьте действие Signflow «Обновить подписи» (или «Открыть URL» `signflow-refresh://refresh`).")
+                        .font(.system(size: 12))
+                        .foregroundColor(SignflowPalette.lightMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(SignflowPalette.lightHelp)
+                )
             }
         }
     }

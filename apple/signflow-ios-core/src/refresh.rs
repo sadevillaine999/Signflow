@@ -1,14 +1,18 @@
 use crate::{
     auth::{ensure_global_providers, validate_anisette_url},
     lockdown::{LOCKDOWND_PORT, LoopbackLockdown, parse_loopback_ip},
-    pairing::{ParsedPairing, reject_symlinks_along_path},
+    pairing::{ParsedPairing, is_reparse_or_symlink, reject_symlinks_along_path},
     vault::{StoredAccountSession, decode_key_b64, open_bytes},
 };
 use isideload::{
     anisette::remote_v3::RemoteV3AnisetteProvider,
     auth::apple_account::{AppToken, AppleAccount},
-    dev::{developer_session::DeveloperSession, devices::DevicesApi, teams::TeamsApi},
-    sideload::{SideloaderBuilder, TeamSelection, builder::MaxCertsBehavior},
+    dev::{
+        developer_session::DeveloperSession, devices::DevicesApi, teams::{DeveloperTeam, TeamsApi},
+    },
+    sideload::{
+        SideloaderBuilder, TeamSelection, builder::MaxCertsBehavior, sideloader::Sideloader,
+    },
     util::{
         callbacks::{ExtensionsBehaviorCallbackBox, MaxCertsCallbackBox},
         fs_storage::FsStorage,
@@ -24,6 +28,9 @@ use std::{
 use zeroize::Zeroizing;
 
 const MAX_REFRESH_IPAS: usize = 32;
+const MAX_SELF_APP_DEPTH: usize = 16;
+const MAX_SELF_APP_ENTRIES: usize = 16_384;
+const MAX_SELF_APP_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
 fn default_lockdown_port() -> u16 {
     LOCKDOWND_PORT
@@ -39,7 +46,10 @@ pub struct RefreshConfig {
     pub vault_aad: String,
     pub sealed_account_envelope: String,
     pub storage_dir: String,
+    #[serde(default)]
     pub ipa_paths: Vec<String>,
+    #[serde(default)]
+    pub self_app_bundle_path: Option<String>,
     #[serde(default)]
     pub anisette_url: Option<String>,
 }
@@ -50,6 +60,7 @@ impl std::fmt::Debug for RefreshConfig {
             .field("loopback_host", &self.loopback_host)
             .field("lockdown_port", &self.lockdown_port)
             .field("ipa_count", &self.ipa_paths.len())
+            .field("has_self_bundle", &self.self_app_bundle_path.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -71,6 +82,16 @@ pub struct RefreshOutcome {
     pub installed_before: usize,
     pub refreshed: Vec<RefreshedItem>,
     pub failed: Vec<RefreshedItem>,
+}
+
+pub(crate) struct TempDirGuard(Option<PathBuf>);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 fn unix_now_secs() -> u64 {
@@ -108,11 +129,227 @@ fn validate_ipa_path(raw: &str) -> Result<PathBuf, Report> {
     Ok(p)
 }
 
+pub(crate) fn validate_self_app_path(raw: &str) -> Result<PathBuf, Report> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("self_app_bundle_path must not be empty");
+    }
+    let p = PathBuf::from(trimmed);
+    if p.file_name().is_none()
+        || !p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+    {
+        bail!("self_app_bundle_path must point to a .app directory");
+    }
+    reject_symlinks_along_path(&p)?;
+    let meta = std::fs::symlink_metadata(&p).context("self_app_bundle_path does not exist")?;
+    if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+        bail!("self_app_bundle_path must be a real directory");
+    }
+    let info_path = p.join("Info.plist");
+    let info_meta = std::fs::symlink_metadata(&info_path)
+        .context("self_app_bundle_path is missing Info.plist")?;
+    if is_reparse_or_symlink(&info_meta) || !info_meta.is_file() {
+        bail!("self_app_bundle_path Info.plist is invalid");
+    }
+    Ok(p)
+}
+
+fn ensure_writable_copied_file(dst: &Path) -> Result<(), Report> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(dst).context("failed to inspect copied bundle file")?;
+        let cur = meta.permissions().mode();
+        let next = cur | 0o600;
+        if next != cur {
+            std::fs::set_permissions(dst, std::fs::Permissions::from_mode(next))
+                .context("failed to make copied bundle file writable")?;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut perms = std::fs::metadata(dst)
+                .context("failed to inspect copied bundle file")?
+                .permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                std::fs::set_permissions(dst, perms)
+                    .context("failed to make copied bundle file writable")?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn copy_app_dir_recursive(
+    src: &Path,
+    dst: &Path,
+    depth: usize,
+    entries: &mut usize,
+    total_bytes: &mut u64,
+) -> Result<(), Report> {
+    if depth > MAX_SELF_APP_DEPTH {
+        bail!("app bundle exceeds maximum nesting depth");
+    }
+    std::fs::create_dir_all(dst).context("failed to create staged app directory")?;
+
+    let read_dir = std::fs::read_dir(src).context("failed to read source app directory")?;
+    for entry_res in read_dir {
+        let entry = entry_res.context("failed to inspect app directory entry")?;
+        let file_name = entry.file_name();
+        let name_str = file_name.to_string_lossy();
+        let src_child = entry.path();
+        let meta =
+            std::fs::symlink_metadata(&src_child).context("failed to stat app entry")?;
+        if is_reparse_or_symlink(&meta) {
+            bail!("symlinks inside app bundle are not allowed");
+        }
+        *entries = entries
+            .checked_add(1)
+            .ok_or_else(|| report!("app bundle entry count overflow"))?;
+        if *entries > MAX_SELF_APP_ENTRIES {
+            bail!("app bundle exceeds maximum entry count");
+        }
+
+        if meta.is_dir() {
+            if name_str.eq_ignore_ascii_case("_CodeSignature") {
+                continue;
+            }
+            let dst_child = dst.join(&file_name);
+            copy_app_dir_recursive(&src_child, &dst_child, depth + 1, entries, total_bytes)?;
+        } else if meta.is_file() {
+            if name_str.eq_ignore_ascii_case("embedded.mobileprovision") {
+                continue;
+            }
+            *total_bytes = total_bytes
+                .checked_add(meta.len())
+                .ok_or_else(|| report!("app bundle total size overflow"))?;
+            if *total_bytes > MAX_SELF_APP_TOTAL_BYTES {
+                bail!("app bundle exceeds maximum size limit");
+            }
+            let dst_child = dst.join(&file_name);
+            std::fs::copy(&src_child, &dst_child).context("failed to copy app bundle file")?;
+            ensure_writable_copied_file(&dst_child)?;
+        } else {
+            bail!("unsupported special file inside app bundle");
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn prepare_writable_app_copy(
+    src_app_dir: &Path,
+    staging_parent: &Path,
+) -> Result<(PathBuf, TempDirGuard), Report> {
+    let app_name = src_app_dir
+        .file_name()
+        .ok_or_else(|| report!("missing .app bundle directory name"))?;
+    reject_symlinks_along_path(staging_parent)?;
+    std::fs::create_dir_all(staging_parent).context("failed to create self staging dir")?;
+
+    let tmp_root = staging_parent.join(format!("self-copy-{}", uuid::Uuid::new_v4()));
+    let guard = TempDirGuard(Some(tmp_root.clone()));
+    let dst_app_dir = tmp_root.join(app_name);
+    let mut entries = 0usize;
+    let mut total_bytes = 0u64;
+    copy_app_dir_recursive(src_app_dir, &dst_app_dir, 0, &mut entries, &mut total_bytes)?;
+    Ok((dst_app_dir, guard))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sign_and_install_entry(
+    loader: &mut Sideloader<MaxCertsCallbackBox, ExtensionsBehaviorCallbackBox>,
+    team: &DeveloperTeam,
+    lockdown: &mut LoopbackLockdown,
+    config: &RefreshConfig,
+    pairing: &ParsedPairing,
+    source_path: PathBuf,
+    label: String,
+    success_detail: &str,
+    refreshed: &mut Vec<RefreshedItem>,
+    failed: &mut Vec<RefreshedItem>,
+) {
+    let signed = match loader
+        .sign_app(source_path, Some(team.clone()), false, Some(|_: f32| async {}))
+        .await
+    {
+        Ok(signed) => signed,
+        Err(err) => {
+            failed.push(RefreshedItem {
+                ipa_path: label,
+                bundle_id: String::new(),
+                status: "sign_failed".into(),
+                detail: format!("{err:#}"),
+                refreshed_at_unix: unix_now_secs(),
+            });
+            return;
+        }
+    };
+    let bundle_id = read_signed_bundle_id(signed.path());
+    let first_try = lockdown.stage_and_install_app(signed.path()).await;
+    let final_try = match first_try {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            // Reconnect once if loopback lockdown socket reset mid-batch; do not mask explicit device rejection.
+            let msg = format!("{first_err:#}");
+            if msg.contains("device rejected installation:") {
+                Err(first_err)
+            } else if let Ok(reconnected) = LoopbackLockdown::connect_loopback(
+                &config.loopback_host,
+                config.lockdown_port,
+                pairing,
+            )
+            .await
+            {
+                *lockdown = reconnected;
+                lockdown.stage_and_install_app(signed.path()).await
+            } else {
+                Err(first_err)
+            }
+        }
+    };
+    match final_try {
+        Ok(()) => {
+            refreshed.push(RefreshedItem {
+                ipa_path: label,
+                bundle_id,
+                status: "installed".into(),
+                detail: success_detail.into(),
+                refreshed_at_unix: unix_now_secs(),
+            });
+        }
+        Err(err) => {
+            failed.push(RefreshedItem {
+                ipa_path: label,
+                bundle_id,
+                status: "install_failed".into(),
+                detail: format!("{err:#}"),
+                refreshed_at_unix: unix_now_secs(),
+            });
+        }
+    }
+}
+
 pub async fn refresh_configured_apps(config: &RefreshConfig) -> Result<RefreshOutcome, Report> {
     ensure_global_providers();
     let _ = parse_loopback_ip(&config.loopback_host)?;
-    if config.ipa_paths.is_empty() || config.ipa_paths.len() > MAX_REFRESH_IPAS {
-        bail!("ipa_paths must contain between 1 and {MAX_REFRESH_IPAS} entries");
+    let self_app_dir = config
+        .self_app_bundle_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validate_self_app_path)
+        .transpose()?;
+
+    if (config.ipa_paths.is_empty() && self_app_dir.is_none())
+        || config.ipa_paths.len() > MAX_REFRESH_IPAS
+    {
+        bail!("ipa_paths or self_app_bundle_path must provide 1..={MAX_REFRESH_IPAS} apps");
     }
 
     let ipa_paths: Vec<PathBuf> = config
@@ -211,13 +448,43 @@ pub async fn refresh_configured_apps(config: &RefreshConfig) -> Result<RefreshOu
 
     let mut refreshed = Vec::new();
     let mut failed = Vec::new();
+
     for ipa_path in ipa_paths {
         let label = ipa_path.to_string_lossy().into_owned();
-        let signed = match loader
-            .sign_app(ipa_path.clone(), Some(team.clone()), false, Some(|_: f32| async {}))
-            .await
-        {
-            Ok(signed) => signed,
+        sign_and_install_entry(
+            &mut loader,
+            &team,
+            &mut lockdown,
+            config,
+            &pairing,
+            ipa_path,
+            label,
+            "Переподписано и установлено через локальный туннель",
+            &mut refreshed,
+            &mut failed,
+        )
+        .await;
+    }
+
+    if let Some(self_src) = self_app_dir {
+        let label = self_src.to_string_lossy().into_owned();
+        let tmp_parent = storage_root.join("tmp-self");
+        match prepare_writable_app_copy(&self_src, &tmp_parent) {
+            Ok((copy_dir, _guard)) => {
+                sign_and_install_entry(
+                    &mut loader,
+                    &team,
+                    &mut lockdown,
+                    config,
+                    &pairing,
+                    copy_dir,
+                    label,
+                    "Signflow переподписал сам себя",
+                    &mut refreshed,
+                    &mut failed,
+                )
+                .await;
+            }
             Err(err) => {
                 failed.push(RefreshedItem {
                     ipa_path: label,
@@ -226,53 +493,10 @@ pub async fn refresh_configured_apps(config: &RefreshConfig) -> Result<RefreshOu
                     detail: format!("{err:#}"),
                     refreshed_at_unix: unix_now_secs(),
                 });
-                continue;
-            }
-        };
-        let bundle_id = read_signed_bundle_id(signed.path());
-        let first_try = lockdown.stage_and_install_app(signed.path()).await;
-        let final_try = match first_try {
-            Ok(()) => Ok(()),
-            Err(first_err) => {
-                // Reconnect once if loopback lockdown socket reset mid-batch; do not mask explicit device rejection.
-                let msg = format!("{first_err:#}");
-                if msg.contains("device rejected installation:") {
-                    Err(first_err)
-                } else if let Ok(reconnected) = LoopbackLockdown::connect_loopback(
-                    &config.loopback_host,
-                    config.lockdown_port,
-                    &pairing,
-                )
-                .await
-                {
-                    lockdown = reconnected;
-                    lockdown.stage_and_install_app(signed.path()).await
-                } else {
-                    Err(first_err)
-                }
-            }
-        };
-        match final_try {
-            Ok(()) => {
-                refreshed.push(RefreshedItem {
-                    ipa_path: label,
-                    bundle_id,
-                    status: "installed".into(),
-                    detail: "Переподписано и установлено через локальный туннель".into(),
-                    refreshed_at_unix: unix_now_secs(),
-                });
-            }
-            Err(err) => {
-                failed.push(RefreshedItem {
-                    ipa_path: label,
-                    bundle_id,
-                    status: "install_failed".into(),
-                    detail: format!("{err:#}"),
-                    refreshed_at_unix: unix_now_secs(),
-                });
             }
         }
     }
+
     lockdown.close().await;
 
     Ok(RefreshOutcome {

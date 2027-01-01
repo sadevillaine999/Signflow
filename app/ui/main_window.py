@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from math import ceil, cos, sin, tau
@@ -46,7 +47,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from app.installer import Installer
+from app.installer import Installer, InstallResult
 from app.integrations import usb
 from app.progress import STAGES, observer
 from app.ui.components.phone import Horizon, PhoneView
@@ -2245,6 +2246,24 @@ class MainWindow(QMainWindow):
             plan, password, phone, from_history=from_history
         )
 
+    @staticmethod
+    def _sanitize_companion_remote_name(
+        raw_name: str | None, fallback_title: str
+    ) -> str:
+        candidate = Path((raw_name or "").replace("\\", "/")).name
+        cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]+', "_", candidate).strip(". ")
+        if not cleaned:
+            fallback = re.sub(
+                r'[\\/:*?"<>|\x00-\x1f\x7f]+', "_", fallback_title or "app"
+            ).strip(". ")
+            cleaned = fallback or "app"
+        if not cleaned.casefold().endswith(".ipa"):
+            cleaned = f"{cleaned}.ipa"
+        if len(cleaned.encode("utf-8")) > 180:
+            stem = Path(cleaned).stem[:80].strip(". ") or "app"
+            cleaned = f"{stem}.ipa"
+        return cleaned
+
     def _dispatch_install(
         self,
         plan: Any,
@@ -2252,6 +2271,7 @@ class MainWindow(QMainWindow):
         phone: dict[str, Any] | None,
         *,
         from_history: bool,
+        preferred_name: str | None = None,
     ) -> None:
         self._wifi_install = bool(
             phone is not None and phone.get("ConnectionType") == "Network"
@@ -2271,6 +2291,49 @@ class MainWindow(QMainWindow):
                 result = self.service.execute(plan, password)
             finally:
                 observer.reset(token)
+
+            sync_fn = getattr(self.service, "sync_ipa_to_companion", None)
+            if callable(sync_fn) and not getattr(result, "warning", None):
+                try:
+                    transport = getattr(plan, "transport", None) or "USB"
+                    mux_id = getattr(plan, "mux_device_id", None)
+                    meta = getattr(result, "meta", None)
+                    bundle_id = str(getattr(meta, "bundle_id", "") or "")
+                    app_title = str(getattr(meta, "name", "") or "app")
+                    if bundle_id.startswith("app.signflow.refresh"):
+                        if transport == "USB":
+                            outcome = sync_fn(
+                                plan.udid,
+                                None,
+                                transport=transport,
+                                mux_device_id=mux_id,
+                                provision_pairing=True,
+                            )
+                            if outcome.synced and outcome.pairing_provisioned:
+                                result = InstallResult(
+                                    meta,
+                                    "Установка подтверждена · pairing передан в Signflow на iPhone.",
+                                )
+                    elif isinstance(getattr(plan, "path", None), Path) and plan.path.is_file():
+                        remote_name = self._sanitize_companion_remote_name(
+                            preferred_name, app_title
+                        )
+                        outcome = sync_fn(
+                            plan.udid,
+                            plan.path,
+                            transport=transport,
+                            mux_device_id=mux_id,
+                            remote_name=remote_name,
+                            provision_pairing=(transport == "USB"),
+                        )
+                        if outcome.synced and outcome.ipa_remote_path:
+                            result = InstallResult(
+                                meta,
+                                "Установка подтверждена · добавлено в автообновление Signflow на iPhone.",
+                            )
+                except Exception:
+                    pass
+
             try:
                 rows = self.service.entries()
             except Exception:
@@ -2311,6 +2374,14 @@ class MainWindow(QMainWindow):
         from_history = prior is not None
         if not from_history:
             self.confirmed = False
+        preferred_name = (
+            source.name
+            if (not from_history and source is not None)
+            else (
+                getattr(prior, "source_name", None)
+                or getattr(prior, "file_name", None)
+            )
+        )
         self._begin("prepare", "Проверяем сборку и подпись…")
 
         def prepared(future: Future[Any]) -> None:
@@ -2342,7 +2413,11 @@ class MainWindow(QMainWindow):
                 self.p12_field.setFocus(Qt.FocusReason.OtherFocusReason)
                 return
             self._dispatch_install(
-                plan, password, phone, from_history=from_history
+                plan,
+                password,
+                phone,
+                from_history=from_history,
+                preferred_name=preferred_name,
             )
 
         def prepare() -> tuple[Any, Any]:

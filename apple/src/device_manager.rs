@@ -1365,17 +1365,199 @@ pub(crate) async fn export_pairing_record_on(
     }))
 }
 
-pub(crate) async fn provision_companion_pairing_on(
+fn select_companion_bundle_id(
+    bundle_ids: &[String],
+    preferred_prefix: Option<&str>,
+) -> Option<String> {
+    let candidates: Vec<&String> = bundle_ids
+        .iter()
+        .filter(|id| !id.to_ascii_lowercase().ends_with(".tunnel"))
+        .collect();
+
+    if let Some(pref) = preferred_prefix.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(exact) = candidates.iter().find(|id| id.as_str() == pref) {
+            return Some((*exact).clone());
+        }
+        let dot_prefix = format!("{pref}.");
+        if let Some(suffixed) = candidates.iter().find(|id| {
+            let s = id.as_str();
+            s.starts_with(&dot_prefix)
+                && !(pref == "app.signflow.refresh"
+                    && (s == "app.signflow.refresh.full"
+                        || s.starts_with("app.signflow.refresh.full.")))
+        }) {
+            return Some((*suffixed).clone());
+        }
+        return None;
+    }
+
+    for fixed in ["app.signflow.refresh.full", "app.signflow.refresh"] {
+        if let Some(exact) = candidates.iter().find(|id| id.as_str() == fixed) {
+            return Some((*exact).clone());
+        }
+        let dot_prefix = format!("{fixed}.");
+        if let Some(suffixed) = candidates.iter().find(|id| id.starts_with(&dot_prefix)) {
+            return Some((*suffixed).clone());
+        }
+    }
+    None
+}
+
+async fn discover_installed_companion_bundle_id(
+    session: &mut TrustedSession,
+    preferred_prefix: Option<&str>,
+) -> Result<Option<String>, Report> {
+    let mut stream = session
+        .open_service(&InstallationProxyClient::service_name())
+        .await?;
+    let mut options = Dictionary::new();
+    options.insert("ApplicationType".into(), "User".into());
+    options.insert(
+        "ReturnAttributes".into(),
+        Plist::Array(vec!["CFBundleIdentifier".into()]),
+    );
+    let mut req = Dictionary::new();
+    req.insert("Command".into(), "Lookup".into());
+    req.insert("ClientOptions".into(), Plist::Dictionary(options));
+    send_frame(&mut stream, &req, IO_DEADLINE).await?;
+    let reply = read_frame_with_limit(&mut stream, IO_DEADLINE, 16 * 1024 * 1024).await?;
+    if super::proxy_error(&reply) {
+        bail!("installation proxy lookup failed");
+    }
+    let Some(raw_apps) = reply.get("LookupResult").and_then(Plist::as_dictionary) else {
+        return Ok(None);
+    };
+    let mut ids: Vec<String> = raw_apps
+        .iter()
+        .filter_map(|(key, val)| {
+            val.as_dictionary()
+                .and_then(|d| d.get("CFBundleIdentifier"))
+                .and_then(Plist::as_string)
+                .map(str::to_owned)
+                .or_else(|| Some(key.clone()))
+        })
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    ids.sort();
+    Ok(select_companion_bundle_id(&ids, preferred_prefix))
+}
+
+fn sanitize_companion_ipa_name(raw: &str) -> Result<String, Report> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.len() > 180
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains(':')
+        || trimmed.contains('\0')
+        || trimmed.chars().any(char::is_control)
+        || !trimmed.to_ascii_lowercase().ends_with(".ipa")
+    {
+        bail!("invalid companion IPA remote filename");
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_companion_ipa_source(
+    ipa_path: &Path,
+    remote_name: Option<&str>,
+) -> Result<(String, u64), Report> {
+    const MAX_COMPANION_IPA_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+    if ipa_path.file_name().is_none()
+        || !ipa_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ipa"))
+    {
+        bail!("companion sync source must end with .ipa");
+    }
+    reject_reparse_path_and_ancestors(ipa_path)?;
+    let meta = std::fs::symlink_metadata(ipa_path)
+        .context("companion sync IPA file does not exist")?;
+    if !meta.is_file() || is_reparse_or_symlink_meta(&meta) {
+        bail!("companion sync IPA path must be a regular non-symlink file");
+    }
+    let len = meta.len();
+    if len == 0 || len > MAX_COMPANION_IPA_BYTES {
+        bail!("companion sync IPA file is empty or exceeds size bound");
+    }
+    let fallback_name = ipa_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| report!("companion IPA filename must be valid UTF-8"))?;
+    let chosen_name = remote_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_name);
+    let clean_name = sanitize_companion_ipa_name(chosen_name)?;
+    Ok((clean_name, len))
+}
+
+async fn open_house_arrest_documents(
+    session: &mut TrustedSession,
+    bundle_id: &str,
+) -> Result<AfcClient, Report> {
+    let mut stream = session
+        .open_service("com.apple.mobile.house_arrest")
+        .await?;
+    let mut vend = Dictionary::new();
+    vend.insert("Command".into(), "VendDocuments".into());
+    vend.insert("Identifier".into(), bundle_id.into());
+    send_frame(&mut stream, &vend, IO_DEADLINE).await?;
+    let reply = read_frame(&mut stream, IO_DEADLINE).await?;
+    if super::proxy_error(&reply)
+        || reply.get("Status").and_then(Plist::as_string) != Some("Complete")
+    {
+        bail!(DeviceActionError::ServiceUnavailable("house_arrest"));
+    }
+    Ok(AfcClient::new(stream))
+}
+
+async fn ensure_documents_dir(afc: &mut AfcClient) -> Result<(), Report> {
+    match timeout(IO_DEADLINE, afc.mk_dir("/Documents")).await {
+        Ok(Ok(())) | Ok(Err(IdeviceError::Afc(AfcError::ObjectExists))) => Ok(()),
+        Ok(Err(err)) => Err(err.into()),
+        Err(_) => bail!(super::DeviceError::Stalled),
+    }
+}
+
+async fn write_pairing_via_afc(
+    afc: &mut AfcClient,
+    serialized: &[u8],
+) -> Result<(), Report> {
+    ensure_documents_dir(afc).await?;
+    let upload_res: Result<(), Report> = async {
+        let mut fd = timeout(
+            IO_DEADLINE,
+            afc.open(COMPANION_PAIRING_REMOTE_PATH, AfcFopenMode::WrOnly),
+        )
+        .await
+        .context(super::DeviceError::Stalled)??;
+        let write_res = timeout(IO_DEADLINE, fd.write_entire(serialized))
+            .await
+            .context(super::DeviceError::Stalled);
+        let close_res = timeout(IO_DEADLINE, fd.close())
+            .await
+            .context(super::DeviceError::Stalled);
+        write_res??;
+        close_res??;
+        Ok(())
+    }
+    .await;
+    if let Err(err) = upload_res {
+        super::afc_upload::remove_path_best_effort(afc, COMPANION_PAIRING_REMOTE_PATH).await;
+        return Err(err);
+    }
+    Ok(())
+}
+
+async fn read_validated_pairing_bytes(
     addr: &UsbmuxdAddr,
     udid: &str,
-    bundle_id: &str,
-    expected_id: Option<u32>,
-) -> Result<Value, Report> {
-    if !valid_udid(udid) {
-        bail!("invalid device identity");
-    }
-    validate_user_bundle_id(bundle_id)?;
-    let mut session = open_trusted_session(addr, udid, Route::Usb, expected_id).await?;
+) -> Result<Zeroizing<Vec<u8>>, Report> {
     let mut pair = timeout(IO_DEADLINE, read_pair_record_nodelay(addr, 0, udid))
         .await
         .context(DeviceActionError::NotPaired)?
@@ -1392,56 +1574,119 @@ pub(crate) async fn provision_companion_pairing_on(
     if byte_len == 0 || byte_len > MAX_EXPORTED_PAIRING_BYTES {
         bail!("pairing record exceeds maximum size for companion provisioning");
     }
+    Ok(serialized)
+}
 
-    let mut stream = session
-        .open_service("com.apple.mobile.house_arrest")
-        .await?;
-    let mut vend = Dictionary::new();
-    vend.insert("Command".into(), "VendDocuments".into());
-    vend.insert("Identifier".into(), bundle_id.into());
-    send_frame(&mut stream, &vend, IO_DEADLINE).await?;
-    let reply = read_frame(&mut stream, IO_DEADLINE).await?;
-    if super::proxy_error(&reply)
-        || reply.get("Status").and_then(Plist::as_string) != Some("Complete")
-    {
-        bail!(DeviceActionError::ServiceUnavailable("house_arrest"));
+pub(crate) async fn provision_companion_pairing_on(
+    addr: &UsbmuxdAddr,
+    udid: &str,
+    bundle_id: &str,
+    expected_id: Option<u32>,
+) -> Result<Value, Report> {
+    if !valid_udid(udid) {
+        bail!("invalid device identity");
     }
+    validate_user_bundle_id(bundle_id)?;
+    let mut session = open_trusted_session(addr, udid, Route::Usb, expected_id).await?;
+    let serialized = read_validated_pairing_bytes(addr, udid).await?;
+    let byte_len = serialized.len();
 
-    let mut afc = AfcClient::new(stream);
-    let upload_res: Result<(), Report> = async {
-        match timeout(IO_DEADLINE, afc.mk_dir("/Documents")).await {
-            Ok(Ok(())) | Ok(Err(IdeviceError::Afc(AfcError::ObjectExists))) => {}
-            Ok(Err(err)) => return Err(err.into()),
-            Err(_) => bail!(super::DeviceError::Stalled),
+    let mut effective_bundle_id = bundle_id.to_owned();
+    let mut afc = match open_house_arrest_documents(&mut session, &effective_bundle_id).await {
+        Ok(client) => client,
+        Err(first_err) => {
+            if let Ok(Some(resolved)) =
+                discover_installed_companion_bundle_id(&mut session, Some(bundle_id)).await
+                && resolved != effective_bundle_id
+            {
+                effective_bundle_id = resolved;
+                open_house_arrest_documents(&mut session, &effective_bundle_id).await?
+            } else {
+                return Err(first_err);
+            }
         }
-        let mut fd = timeout(
-            IO_DEADLINE,
-            afc.open(COMPANION_PAIRING_REMOTE_PATH, AfcFopenMode::WrOnly),
-        )
-        .await
-        .context(super::DeviceError::Stalled)??;
-        let write_res = timeout(IO_DEADLINE, fd.write_entire(&serialized))
-            .await
-            .context(super::DeviceError::Stalled);
-        let close_res = timeout(IO_DEADLINE, fd.close())
-            .await
-            .context(super::DeviceError::Stalled);
-        write_res??;
-        close_res??;
-        Ok(())
-    }
-    .await;
-    if let Err(err) = upload_res {
-        super::afc_upload::remove_path_best_effort(&mut afc, COMPANION_PAIRING_REMOTE_PATH).await;
-        return Err(err);
-    }
+    };
+
+    write_pairing_via_afc(&mut afc, &serialized).await?;
 
     Ok(json!({
         "event": "companion_provisioned",
         "udid": udid,
-        "bundle_id": bundle_id,
+        "bundle_id": effective_bundle_id,
         "remote_path": COMPANION_PAIRING_REMOTE_PATH,
         "bytes": byte_len,
+    }))
+}
+
+pub(crate) async fn sync_companion_ipa_on(
+    addr: &UsbmuxdAddr,
+    udid: &str,
+    route: Route,
+    expected_id: Option<u32>,
+    ipa_path: Option<&Path>,
+    remote_name: Option<&str>,
+    provision_pairing: bool,
+) -> Result<Value, Report> {
+    if !valid_udid(udid) {
+        bail!("invalid device identity");
+    }
+    let validated_ipa = match ipa_path {
+        Some(path) => Some(validate_companion_ipa_source(path, remote_name)?),
+        None => None,
+    };
+    if validated_ipa.is_none() && !provision_pairing {
+        return Ok(json!({
+            "event": "companion_sync_skipped",
+            "udid": udid,
+            "reason": "nothing_to_sync",
+        }));
+    }
+
+    let mut session = open_trusted_session(addr, udid, route, expected_id).await?;
+    let Some(resolved_bid) = discover_installed_companion_bundle_id(&mut session, None).await?
+    else {
+        return Ok(json!({
+            "event": "companion_sync_skipped",
+            "udid": udid,
+            "reason": "not_installed",
+        }));
+    };
+
+    let mut afc = open_house_arrest_documents(&mut session, &resolved_bid).await?;
+    ensure_documents_dir(&mut afc).await?;
+
+    let mut ipa_remote_path: Option<String> = None;
+    let mut ipa_bytes: Option<u64> = None;
+    if let (Some(src_path), Some((clean_name, file_len))) = (ipa_path, validated_ipa) {
+        let std_file = std::fs::File::open(src_path)
+            .context("failed to open IPA file for companion sync")?;
+        let remote_path = format!("/Documents/{clean_name}");
+        if let Err(err) =
+            super::afc_upload::upload_file_handle(&mut afc, std_file, &remote_path, |_| {}).await
+        {
+            super::afc_upload::remove_path_best_effort(&mut afc, &remote_path).await;
+            return Err(err);
+        }
+        ipa_remote_path = Some(remote_path);
+        ipa_bytes = Some(file_len);
+    }
+
+    let mut pairing_provisioned = false;
+    if provision_pairing
+        && route == Route::Usb
+        && let Ok(serialized) = read_validated_pairing_bytes(addr, udid).await
+        && write_pairing_via_afc(&mut afc, &serialized).await.is_ok()
+    {
+        pairing_provisioned = true;
+    }
+
+    Ok(json!({
+        "event": "companion_synced",
+        "udid": udid,
+        "bundle_id": resolved_bid,
+        "ipa_remote_path": ipa_remote_path,
+        "ipa_bytes": ipa_bytes,
+        "pairing_provisioned": pairing_provisioned,
     }))
 }
 
@@ -3229,5 +3474,299 @@ mod tests {
         assert_eq!(prov["bytes"], received_bytes.len());
         let parsed_remote = PairingFile::from_bytes(&received_bytes).unwrap();
         assert_eq!(parsed_remote.udid.as_deref(), Some("PH-Q5"));
+    }
+
+    #[tokio::test]
+    async fn dm_q6_sync_companion_ipa_and_team_suffix_resolution() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ipa_file = dir.path().join("Demo.ipa");
+        let ipa_payload = b"PK\x03\x04companion-sync-payload-0123456789";
+        std::fs::write(&ipa_file, ipa_payload).unwrap();
+
+        assert!(
+            select_companion_bundle_id(
+                &[
+                    "app.signflow.refresh.full.TEAM9.tunnel".into(),
+                    "app.signflow.refresh.TEAM9".into(),
+                ],
+                Some("app.signflow.refresh"),
+            )
+            .as_deref()
+                == Some("app.signflow.refresh.TEAM9")
+        );
+        assert!(
+            select_companion_bundle_id(
+                &[
+                    "app.signflow.refresh.full.TEAM9.tunnel".into(),
+                    "app.signflow.refresh.TEAM9".into(),
+                    "app.signflow.refresh.full.TEAM9".into(),
+                ],
+                None,
+            )
+            .as_deref()
+                == Some("app.signflow.refresh.full.TEAM9")
+        );
+
+        let unused_addr = UsbmuxdAddr::TcpSocket("127.0.0.1:1".parse().unwrap());
+        assert!(
+            sync_companion_ipa_on(
+                &unused_addr,
+                "PH-Q6",
+                Route::Usb,
+                Some(1),
+                Some(&ipa_file),
+                Some("../bad.ipa"),
+                false,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            sync_companion_ipa_on(
+                &unused_addr,
+                "PH-Q6",
+                Route::Usb,
+                Some(1),
+                Some(&dir.path().join("missing.ipa")),
+                None,
+                false,
+            )
+            .await
+            .is_err()
+        );
+
+        let (_, pair_bytes, tls_acceptor) = make_test_pair("PH-Q6");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = UsbmuxdAddr::TcpSocket(listener.local_addr().unwrap());
+
+        let installed_flag = Arc::new(AtomicBool::new(true));
+        let uploaded_files = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+        let saw_vend_bundle: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        let inst_c = Arc::clone(&installed_flag);
+        let up_c = Arc::clone(&uploaded_files);
+        let vd_c = Arc::clone(&saw_vend_bundle);
+        let acc = Arc::new(tls_acceptor);
+        let pair_b = pair_bytes;
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut mux, _)) = listener.accept().await else { break };
+                let inst_c = Arc::clone(&inst_c);
+                let up_c = Arc::clone(&up_c);
+                let vd_c = Arc::clone(&vd_c);
+                let acc = Arc::clone(&acc);
+                let pair_b = pair_b.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let Some(req) = recv_mux(&mut mux).await else { break };
+                        match req.plist.get("MessageType").and_then(Plist::as_string) {
+                            Some("ListDevices") => {
+                                let mut props = Dictionary::new();
+                                props.insert("ConnectionType".into(), "USB".into());
+                                props.insert("DeviceID".into(), 66u64.into());
+                                props.insert("SerialNumber".into(), "PH-Q6".into());
+                                let mut dev = Dictionary::new();
+                                dev.insert("DeviceID".into(), 66u64.into());
+                                dev.insert("MessageType".into(), "Attached".into());
+                                dev.insert("Properties".into(), Plist::Dictionary(props));
+                                let mut root = Dictionary::new();
+                                root.insert("DeviceList".into(), Plist::Array(vec![Plist::Dictionary(dev)]));
+                                let _ = mux.write_all(&Vec::from(RawPacket::new(root, 1, 8, req.tag))).await;
+                            }
+                            Some("ReadPairRecord") => {
+                                let mut root = Dictionary::new();
+                                root.insert("PairRecordData".into(), Plist::Data(pair_b.clone()));
+                                let _ = mux.write_all(&Vec::from(RawPacket::new(root, 1, 8, req.tag))).await;
+                            }
+                            Some("Connect") => {
+                                let port = u16::from_be(req.plist["PortNumber"].as_unsigned_integer().unwrap_or(0) as u16);
+                                let mut ok = Dictionary::new();
+                                ok.insert("MessageType".into(), "Result".into());
+                                ok.insert("Number".into(), 0u64.into());
+                                let _ = mux.write_all(&Vec::from(RawPacket::new(ok, 1, 1, req.tag))).await;
+                                match port {
+                                    62078 => {
+                                        let mut plain = Some(mux);
+                                        let mut tls_opt = None;
+                                        loop {
+                                            let frame = if let Some(s) = plain.as_mut() {
+                                                read_plist_frame(s).await
+                                            } else if let Some(s) = tls_opt.as_mut() {
+                                                read_plist_frame(s).await
+                                            } else {
+                                                break;
+                                            };
+                                            let Some(msg) = frame else { break };
+                                            let mut reply = Dictionary::new();
+                                            match msg.get("Request").and_then(Plist::as_string) {
+                                                Some("StartSession") => {
+                                                    reply.insert("EnableSessionSSL".into(), true.into());
+                                                    reply.insert("SessionID".into(), "sess-q6".into());
+                                                    if let Some(mut p) = plain.take() {
+                                                        let _ = send_plist_frame(&mut p, &reply).await;
+                                                        tls_opt = Some(acc.accept(p).await.unwrap());
+                                                    }
+                                                    continue;
+                                                }
+                                                Some("GetValue") if msg.get("Key").and_then(Plist::as_string) == Some("UniqueDeviceID") => {
+                                                    reply.insert("Value".into(), "PH-Q6".into());
+                                                }
+                                                Some("StartService") => {
+                                                    let svc = msg["Service"].as_string().unwrap_or("");
+                                                    let p = match svc {
+                                                        "com.apple.mobile.installation_proxy" => 50701u64,
+                                                        "com.apple.mobile.house_arrest" => 50702u64,
+                                                        _ => 0u64,
+                                                    };
+                                                    reply.insert("Port".into(), p.into());
+                                                    reply.insert("EnableServiceSSL".into(), true.into());
+                                                }
+                                                _ => {}
+                                            }
+                                            let sent = if let Some(s) = plain.as_mut() {
+                                                send_plist_frame(s, &reply).await
+                                            } else if let Some(s) = tls_opt.as_mut() {
+                                                send_plist_frame(s, &reply).await
+                                            } else {
+                                                break;
+                                            };
+                                            if sent.is_err() { break; }
+                                        }
+                                        break;
+                                    }
+                                    50701 => {
+                                        let mut tls = acc.accept(mux).await.unwrap();
+                                        let Some(_) = read_plist_frame(&mut tls).await else { break };
+                                        let mut lookup = Dictionary::new();
+                                        if inst_c.load(Ordering::SeqCst) {
+                                            let mut entry = Dictionary::new();
+                                            entry.insert("CFBundleIdentifier".into(), "app.signflow.refresh.TEAM123".into());
+                                            lookup.insert("app.signflow.refresh.TEAM123".into(), Plist::Dictionary(entry));
+                                        }
+                                        let mut reply = Dictionary::new();
+                                        reply.insert("Status".into(), "Complete".into());
+                                        reply.insert("LookupResult".into(), Plist::Dictionary(lookup));
+                                        let _ = send_plist_frame(&mut tls, &reply).await;
+                                        break;
+                                    }
+                                    50702 => {
+                                        let mut tls = acc.accept(mux).await.unwrap();
+                                        let Some(vend) = read_plist_frame(&mut tls).await else { break };
+                                        if vend.get("Command").and_then(Plist::as_string) == Some("VendDocuments") {
+                                            *vd_c.lock().await = vend.get("Identifier").and_then(Plist::as_string).map(str::to_owned);
+                                            let mut ok_vend = Dictionary::new();
+                                            ok_vend.insert("Status".into(), "Complete".into());
+                                            let _ = send_plist_frame(&mut tls, &ok_vend).await;
+                                        } else {
+                                            break;
+                                        }
+                                        use idevice::afc::{MAGIC, opcode::AfcOpcode};
+                                        let mut next_fd = 10u64;
+                                        let mut open_paths: std::collections::HashMap<u64, String> = std::collections::HashMap::new();
+                                        let mut open_bufs: std::collections::HashMap<u64, Vec<u8>> = std::collections::HashMap::new();
+                                        loop {
+                                            let mut hdr = [0u8; 40];
+                                            if tls.read_exact(&mut hdr).await.is_err() { break; }
+                                            let entire = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+                                            let hdr_len = u64::from_le_bytes(hdr[16..24].try_into().unwrap());
+                                            let pkt_num = u64::from_le_bytes(hdr[24..32].try_into().unwrap());
+                                            let op = u64::from_le_bytes(hdr[32..40].try_into().unwrap());
+                                            let extra_len = usize::try_from(hdr_len.saturating_sub(40)).unwrap();
+                                            let mut extra = vec![0u8; extra_len];
+                                            if extra_len > 0 && tls.read_exact(&mut extra).await.is_err() { break; }
+                                            let data_len = usize::try_from(entire.saturating_sub(hdr_len)).unwrap();
+                                            let mut data = vec![0u8; data_len];
+                                            if data_len > 0 && tls.read_exact(&mut data).await.is_err() { break; }
+
+                                            let mut resp = [0u8; 48];
+                                            resp[..8].copy_from_slice(&MAGIC.to_le_bytes());
+                                            resp[8..16].copy_from_slice(&48u64.to_le_bytes());
+                                            resp[16..24].copy_from_slice(&48u64.to_le_bytes());
+                                            resp[24..32].copy_from_slice(&pkt_num.to_le_bytes());
+                                            if op == AfcOpcode::FileOpen as u64 && extra.len() >= 8 {
+                                                let path = String::from_utf8_lossy(&extra[8..])
+                                                    .trim_end_matches('\0')
+                                                    .to_owned();
+                                                let fd = next_fd;
+                                                next_fd += 1;
+                                                open_paths.insert(fd, path);
+                                                open_bufs.insert(fd, Vec::new());
+                                                resp[32..40].copy_from_slice(&(AfcOpcode::FileOpenRes as u64).to_le_bytes());
+                                                resp[40..48].copy_from_slice(&fd.to_le_bytes());
+                                            } else if op == AfcOpcode::Write as u64 && extra.len() >= 8 {
+                                                let fd = u64::from_le_bytes(extra[..8].try_into().unwrap());
+                                                if let Some(buf) = open_bufs.get_mut(&fd) {
+                                                    buf.extend_from_slice(&data);
+                                                }
+                                                resp[32..40].copy_from_slice(&(AfcOpcode::Status as u64).to_le_bytes());
+                                                resp[40..48].copy_from_slice(&0u64.to_le_bytes());
+                                            } else if op == AfcOpcode::FileClose as u64 && extra.len() >= 8 {
+                                                let fd = u64::from_le_bytes(extra[..8].try_into().unwrap());
+                                                if let (Some(path), Some(buf)) = (open_paths.remove(&fd), open_bufs.remove(&fd)) {
+                                                    up_c.lock().await.push((path, buf));
+                                                }
+                                                resp[32..40].copy_from_slice(&(AfcOpcode::Status as u64).to_le_bytes());
+                                                resp[40..48].copy_from_slice(&0u64.to_le_bytes());
+                                            } else {
+                                                resp[32..40].copy_from_slice(&(AfcOpcode::Status as u64).to_le_bytes());
+                                                resp[40..48].copy_from_slice(&0u64.to_le_bytes());
+                                            }
+                                            if tls.write_all(&resp).await.is_err() || tls.flush().await.is_err() { break; }
+                                        }
+                                        break;
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                });
+            }
+        });
+
+        let synced = timeout(
+            Duration::from_secs(5),
+            sync_companion_ipa_on(
+                &addr,
+                "PH-Q6",
+                Route::Usb,
+                Some(66),
+                Some(&ipa_file),
+                Some("FriendlyName.ipa"),
+                true,
+            ),
+        )
+        .await
+        .unwrap()
+        .expect("sync_companion_ipa_on must succeed");
+
+        assert_eq!(synced["event"], "companion_synced");
+        assert_eq!(synced["bundle_id"], "app.signflow.refresh.TEAM123");
+        assert_eq!(synced["ipa_remote_path"], "/Documents/FriendlyName.ipa");
+        assert_eq!(synced["ipa_bytes"], ipa_payload.len());
+        assert_eq!(synced["pairing_provisioned"], true);
+        assert_eq!(
+            saw_vend_bundle.lock().await.as_deref(),
+            Some("app.signflow.refresh.TEAM123")
+        );
+        let files = uploaded_files.lock().await.clone();
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0].0, "/Documents/FriendlyName.ipa");
+        assert_eq!(files[0].1, ipa_payload);
+        assert_eq!(files[1].0, COMPANION_PAIRING_REMOTE_PATH);
+
+        installed_flag.store(false, Ordering::SeqCst);
+        let skipped = timeout(
+            Duration::from_secs(5),
+            sync_companion_ipa_on(&addr, "PH-Q6", Route::Usb, Some(66), Some(&ipa_file), None, false),
+        )
+        .await
+        .unwrap()
+        .expect("missing companion must return clean skip event");
+        server.abort();
+        assert_eq!(skipped["event"], "companion_sync_skipped");
+        assert_eq!(skipped["reason"], "not_installed");
     }
 }

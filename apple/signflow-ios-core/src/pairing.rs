@@ -57,7 +57,7 @@ fn valid_ascii_id(value: &str, max_len: usize) -> bool {
             .all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>' | b'\\' | b'/'))
 }
 
-fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
+pub(crate) fn is_reparse_or_symlink(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

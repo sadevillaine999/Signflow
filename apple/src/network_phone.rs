@@ -1485,6 +1485,24 @@ pub async fn bridge(request: Value) -> Result<Value, Report> {
             device_manager::provision_companion_pairing_on(&addr, udid, bundle_id, expected_id)
                 .await
         }
+        Some("sync_companion") => {
+            let udid = text(&request, "udid")?;
+            let route = Route::parse(request["transport"].as_str())?;
+            let expected_id = requested_id(&request)?;
+            let ipa_path = request["ipa_path"].as_str().map(std::path::Path::new);
+            let remote_name = request["remote_name"].as_str();
+            let provision_pairing = request["provision_pairing"].as_bool() == Some(true);
+            device_manager::sync_companion_ipa_on(
+                &addr,
+                udid,
+                route,
+                expected_id,
+                ipa_path,
+                remote_name,
+                provision_pairing,
+            )
+            .await
+        }
         _ => bail!("unsupported device request"),
     }
 }

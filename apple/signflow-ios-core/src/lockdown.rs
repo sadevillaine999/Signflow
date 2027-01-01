@@ -105,6 +105,8 @@ pub struct InstalledAppInfo {
     pub name: String,
     pub version: String,
     pub build: String,
+    #[serde(default)]
+    pub signer_identity: String,
 }
 
 /// Strictly validates that `host` resolves WITHOUT DNS to a local/VPN loopback IP literal
@@ -351,6 +353,7 @@ impl LoopbackLockdown {
                 "CFBundleExecutable".into(),
                 "CFBundleShortVersionString".into(),
                 "CFBundleVersion".into(),
+                "SignerIdentity".into(),
             ]),
         );
         let mut req = Dictionary::new();
@@ -400,11 +403,18 @@ impl LoopbackLockdown {
                 .map(str::trim)
                 .unwrap_or("")
                 .to_owned();
+            let signer_identity = dict
+                .get("SignerIdentity")
+                .and_then(Plist::as_string)
+                .map(str::trim)
+                .unwrap_or("")
+                .to_owned();
             out.push(InstalledAppInfo {
                 bundle_id,
                 name,
                 version,
                 build,
+                signer_identity,
             });
         }
         out.sort_by(|a, b| a.bundle_id.cmp(&b.bundle_id));

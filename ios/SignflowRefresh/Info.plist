@@ -4,7 +4,8 @@
 <dict>
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array>
-        <string>app.signflow.refresh.auto</string>
+        <string>$(PRODUCT_BUNDLE_IDENTIFIER).auto</string>
+        <string>$(PRODUCT_BUNDLE_IDENTIFIER).processing</string>
     </array>
     <key>CFBundleDevelopmentRegion</key>
     <string>$(DEVELOPMENT_LANGUAGE)</string>

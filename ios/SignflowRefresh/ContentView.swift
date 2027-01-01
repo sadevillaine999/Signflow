@@ -30,19 +30,22 @@ final class RefreshCoordinator: ObservableObject {
     @Published private(set) var persistedState: PersistedAppState
     @Published private(set) var ipaItems: [IpaMetadata] = []
     @Published private(set) var installedApps: [InstalledDeviceApp] = []
+    @Published private(set) var selfProfile: SelfProvisioningInfo
     @Published private(set) var pairingSummary: PairingSummary?
     @Published private(set) var probeInfo: LoopbackProbeInfo?
     @Published private(set) var hasVaultSession: Bool
     @Published private(set) var isRefreshing: Bool = false
     @Published private(set) var isProbing: Bool = false
-    @Published private(set) var feedbackMessage: String = "Добавьте IPA и обновите подпись в одно касание."
+    @Published private(set) var feedbackMessage: String = "Signflow готов к обновлению подписей в одно касание."
     @Published private(set) var feedbackTone: FeedbackTone = .neutral
     @Published var activeSheet: ActiveSheet?
 
     private init() {
-        self.persistedState = LocalStore.load()
+        let loaded = LocalStore.load()
+        self.persistedState = loaded
         self.hasVaultSession = KeychainStore.hasSavedSession()
         self.ipaItems = IpaInspector.scanDocuments()
+        self.selfProfile = ProvisioningReader.readSelfProfile()
     }
 
     var accountEmail: String? {
@@ -55,6 +58,14 @@ final class RefreshCoordinator: ObservableObject {
 
     var autoRefreshEnabled: Bool {
         persistedState.autoRefreshEnabled
+    }
+
+    var autoRefreshSelf: Bool {
+        persistedState.autoRefreshSelf
+    }
+
+    var expiryRemindersEnabled: Bool {
+        persistedState.expiryRemindersEnabled
     }
 
     var anisetteUrl: String {
@@ -70,13 +81,32 @@ final class RefreshCoordinator: ObservableObject {
     }
 
     var isReadyForOneTap: Bool {
-        hasVaultSession && pairingSummary != nil && !ipaItems.isEmpty
+        hasVaultSession && pairingSummary != nil && (persistedState.autoRefreshSelf || !ipaItems.isEmpty)
+    }
+
+    var unmanagedSideloadedApps: [InstalledDeviceApp] {
+        let teamId = persistedState.account?.teamId ?? selfProfile.teamId
+        return installedApps.filter { app in
+            guard app.isSideloaded else { return false }
+            if ProvisioningReader.isSelfBundleId(app.bundleId) {
+                return false
+            }
+            return !ipaItems.contains { ipa in
+                ProvisioningReader.matchesBundleId(
+                    ipaBundleId: ipa.bundleId,
+                    installedBundleId: app.bundleId,
+                    teamId: teamId
+                )
+            }
+        }
     }
 
     func reloadAll() {
         persistedState = LocalStore.load()
         hasVaultSession = KeychainStore.hasSavedSession()
         ipaItems = IpaInspector.scanDocuments()
+        selfProfile = ProvisioningReader.readSelfProfile()
+        syncNotifications()
         Task { await refreshPairingSummary() }
     }
 
@@ -91,6 +121,15 @@ final class RefreshCoordinator: ObservableObject {
     func setFeedback(_ message: String, tone: FeedbackTone = .neutral) {
         feedbackMessage = message
         feedbackTone = tone
+    }
+
+    private func syncNotifications() {
+        NotificationScheduler.syncExpiryReminders(
+            enabled: persistedState.expiryRemindersEnabled,
+            selfExpiry: selfProfile.expirationDate,
+            selfName: selfProfile.appName,
+            records: Array(persistedState.recordsByFile.values)
+        )
     }
 
     func saveAuthenticatedAccount(
@@ -147,9 +186,38 @@ final class RefreshCoordinator: ObservableObject {
         LocalStore.save(persistedState)
         BackgroundScheduler.syncSchedule(enabled: enabled)
         setFeedback(
-            enabled ? "Автообновление каждые ~12 часов включено." : "Фоновое автообновление отключено.",
+            enabled ? "Фоновое автообновление включено." : "Фоновое автообновление отключено.",
             tone: .neutral
         )
+    }
+
+    func updateAutoRefreshSelf(_ enabled: Bool) {
+        persistedState.autoRefreshSelf = enabled
+        LocalStore.save(persistedState)
+        setFeedback(
+            enabled ? "Самообновление Signflow включено." : "Самообновление Signflow отключено.",
+            tone: .neutral
+        )
+    }
+
+    func updateExpiryReminders(_ enabled: Bool) {
+        persistedState.expiryRemindersEnabled = enabled
+        LocalStore.save(persistedState)
+        if enabled {
+            Task {
+                let granted = await NotificationScheduler.requestAuthorization()
+                syncNotifications()
+                setFeedback(
+                    granted
+                        ? "Уведомления за 24 ч и 3 ч до истечения включены."
+                        : "Разрешите уведомления в Настройках iOS, чтобы получать напоминания.",
+                    tone: granted ? .ok : .neutral
+                )
+            }
+        } else {
+            syncNotifications()
+            setFeedback("Напоминания о сроке отключены.", tone: .neutral)
+        }
     }
 
     func updateAnisetteUrl(_ raw: String) async throws {
@@ -231,6 +299,7 @@ final class RefreshCoordinator: ObservableObject {
         persistedState.recordsByFile.removeValue(forKey: ipa.fileName)
         LocalStore.save(persistedState)
         ipaItems = IpaInspector.scanDocuments()
+        syncNotifications()
         setFeedback("Удалено: \(ipa.fileName)", tone: .neutral)
     }
 
@@ -262,20 +331,11 @@ final class RefreshCoordinator: ObservableObject {
 
     @discardableResult
     func runOneTapRefresh(background: Bool = false) async -> Bool {
-        let currentIpas = IpaInspector.scanDocuments()
-        ipaItems = currentIpas
-        return await refreshFiles(currentIpas.map(\.filePath), background: background)
-    }
-
-    @discardableResult
-    func refreshSingleIpa(_ ipa: IpaMetadata) async -> Bool {
-        await refreshFiles([ipa.filePath], background: false)
-    }
-
-    private func refreshFiles(_ paths: [String], background: Bool) async -> Bool {
         guard !isRefreshing else { return false }
         persistedState = LocalStore.load()
         hasVaultSession = KeychainStore.hasSavedSession()
+        ipaItems = IpaInspector.scanDocuments()
+        selfProfile = ProvisioningReader.readSelfProfile()
 
         guard hasVaultSession else {
             setFeedback("Войдите в Apple ID для подписи приложений.", tone: .error)
@@ -287,8 +347,13 @@ final class RefreshCoordinator: ObservableObject {
             if !background { activeSheet = .settings }
             return false
         }
-        guard !paths.isEmpty else {
-            setFeedback("Добавьте хотя бы один файл .ipa для обновления.", tone: .neutral)
+
+        let otherIpas = ipaItems.filter { !ProvisioningReader.isSelfBundleId($0.bundleId) }
+        let manualSelfIpa = ipaItems.first { ProvisioningReader.isSelfBundleId($0.bundleId) }
+        let shouldRefreshSelf = persistedState.autoRefreshSelf || manualSelfIpa != nil
+
+        guard !otherIpas.isEmpty || shouldRefreshSelf else {
+            setFeedback("Добавьте IPA или включите самообновление Signflow в Настройках.", tone: .neutral)
             return false
         }
 
@@ -301,46 +366,145 @@ final class RefreshCoordinator: ObservableObject {
             let probe = try await TunnelController.ensureLoopbackReady(pairingPath: KeychainStore.pairingFileURL.path)
             probeInfo = probe
 
-            let anisetteClean = persistedState.anisetteUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-            let config = RefreshConfig(
-                loopbackHost: TunnelController.loopbackHost,
-                lockdownPort: TunnelController.lockdowndPort,
-                pairingPath: KeychainStore.pairingFileURL.path,
-                vaultKeyB64: sealed.keyB64,
-                vaultAad: KeychainStore.vaultAAD,
-                sealedAccountEnvelope: sealed.envelope,
-                storageDir: KeychainStore.isideloadStorageURL.path,
-                ipaPaths: paths,
-                anisetteUrl: anisetteClean.isEmpty ? nil : anisetteClean
-            )
+            var refreshedCount = 0
+            var failedItems: [RefreshedItem] = []
 
-            let outcome = try await CoreBridge.refreshApps(config: config)
-            LocalStore.applyOutcome(outcome, ipas: ipaItems, to: &persistedState)
-
-            if let apps = try? await CoreBridge.listInstalledApps(
-                host: TunnelController.loopbackHost,
-                port: TunnelController.lockdowndPort,
-                pairingPath: KeychainStore.pairingFileURL.path
-            ) {
-                installedApps = apps
-            }
-
-            if outcome.failed.isEmpty {
-                setFeedback("Обновлено приложений: \(outcome.refreshed.count)", tone: .ok)
-                return true
-            } else if !outcome.refreshed.isEmpty {
-                setFeedback(
-                    "Обновлено: \(outcome.refreshed.count), ошибок: \(outcome.failed.count)",
-                    tone: .error
+            if !otherIpas.isEmpty {
+                setFeedback("Обновляю сторонние приложения (\(otherIpas.count))...", tone: .neutral)
+                let batchOutcome = try await runCoreRefresh(
+                    sealed: sealed,
+                    ipaPaths: otherIpas.map(\.filePath),
+                    selfAppBundlePath: nil
                 )
-                return false
-            } else {
-                let firstErr = outcome.failed.first?.detail ?? "Не удалось обновить подпись."
-                setFeedback(firstErr, tone: .error)
-                return false
+                refreshedCount += batchOutcome.refreshed.count
+                failedItems.append(contentsOf: batchOutcome.failed)
+                LocalStore.applyOutcome(batchOutcome, ipas: ipaItems, to: &persistedState)
+                syncNotifications()
             }
+
+            if shouldRefreshSelf {
+                setFeedback("Обновляю подпись самого Signflow...", tone: .neutral)
+                let selfOutcome: RefreshOutcome
+                if let manual = manualSelfIpa {
+                    selfOutcome = try await runCoreRefresh(
+                        sealed: sealed,
+                        ipaPaths: [manual.filePath],
+                        selfAppBundlePath: nil
+                    )
+                } else {
+                    selfOutcome = try await runCoreRefresh(
+                        sealed: sealed,
+                        ipaPaths: [],
+                        selfAppBundlePath: Bundle.main.bundleURL.path
+                    )
+                }
+                refreshedCount += selfOutcome.refreshed.count
+                failedItems.append(contentsOf: selfOutcome.failed)
+                LocalStore.applyOutcome(selfOutcome, ipas: ipaItems, to: &persistedState)
+                selfProfile = ProvisioningReader.readSelfProfile()
+                syncNotifications()
+            }
+
+            await refreshInstalledAppsBestEffort()
+            return applySummaryFeedback(refreshedCount: refreshedCount, failedItems: failedItems)
         } catch {
             setFeedback(error.localizedDescription, tone: .error)
+            return false
+        }
+    }
+
+    @discardableResult
+    func refreshSingleIpa(_ ipa: IpaMetadata) async -> Bool {
+        await runSingleBatch(ipaPaths: [ipa.filePath], selfAppBundlePath: nil)
+    }
+
+    @discardableResult
+    func refreshSelfOnly() async -> Bool {
+        await runSingleBatch(ipaPaths: [], selfAppBundlePath: Bundle.main.bundleURL.path)
+    }
+
+    private func runSingleBatch(ipaPaths: [String], selfAppBundlePath: String?) async -> Bool {
+        guard !isRefreshing else { return false }
+        persistedState = LocalStore.load()
+        hasVaultSession = KeychainStore.hasSavedSession()
+
+        guard hasVaultSession else {
+            setFeedback("Войдите в Apple ID для подписи приложений.", tone: .error)
+            activeSheet = .account
+            return false
+        }
+        guard KeychainStore.hasPairingFile() else {
+            setFeedback("Добавьте файл .mobiledevicepairing в Настройках.", tone: .error)
+            activeSheet = .settings
+            return false
+        }
+
+        isRefreshing = true
+        setFeedback("Подготовка локального туннеля и подпись...", tone: .neutral)
+        defer { isRefreshing = false }
+
+        do {
+            let sealed = try KeychainStore.loadSealedEnvelope()
+            let probe = try await TunnelController.ensureLoopbackReady(pairingPath: KeychainStore.pairingFileURL.path)
+            probeInfo = probe
+
+            let outcome = try await runCoreRefresh(
+                sealed: sealed,
+                ipaPaths: ipaPaths,
+                selfAppBundlePath: selfAppBundlePath
+            )
+            LocalStore.applyOutcome(outcome, ipas: ipaItems, to: &persistedState)
+            selfProfile = ProvisioningReader.readSelfProfile()
+            syncNotifications()
+            await refreshInstalledAppsBestEffort()
+            return applySummaryFeedback(refreshedCount: outcome.refreshed.count, failedItems: outcome.failed)
+        } catch {
+            setFeedback(error.localizedDescription, tone: .error)
+            return false
+        }
+    }
+
+    private func runCoreRefresh(
+        sealed: (keyB64: String, envelope: String),
+        ipaPaths: [String],
+        selfAppBundlePath: String?
+    ) async throws -> RefreshOutcome {
+        let anisetteClean = persistedState.anisetteUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let config = RefreshConfig(
+            loopbackHost: TunnelController.loopbackHost,
+            lockdownPort: TunnelController.lockdowndPort,
+            pairingPath: KeychainStore.pairingFileURL.path,
+            vaultKeyB64: sealed.keyB64,
+            vaultAad: KeychainStore.vaultAAD,
+            sealedAccountEnvelope: sealed.envelope,
+            storageDir: KeychainStore.isideloadStorageURL.path,
+            ipaPaths: ipaPaths,
+            selfAppBundlePath: selfAppBundlePath,
+            anisetteUrl: anisetteClean.isEmpty ? nil : anisetteClean
+        )
+        return try await CoreBridge.refreshApps(config: config)
+    }
+
+    private func refreshInstalledAppsBestEffort() async {
+        if let apps = try? await CoreBridge.listInstalledApps(
+            host: TunnelController.loopbackHost,
+            port: TunnelController.lockdowndPort,
+            pairingPath: KeychainStore.pairingFileURL.path
+        ) {
+            installedApps = apps
+        }
+    }
+
+    private func applySummaryFeedback(refreshedCount: Int, failedItems: [RefreshedItem]) -> Bool {
+        if failedItems.isEmpty {
+            setFeedback("Обновлено приложений: \(refreshedCount)", tone: .ok)
+            return true
+        } else if refreshedCount > 0 {
+            setFeedback("Обновлено: \(refreshedCount), ошибок: \(failedItems.count)", tone: .error)
+            return false
+        } else {
+            let firstErr = failedItems.first?.detail ?? "Не удалось обновить подпись."
+            setFeedback(firstErr, tone: .error)
             return false
         }
     }
@@ -367,11 +531,17 @@ struct ContentView: View {
                         heroControlBlock
                             .padding(.top, 18)
 
-                        if !coordinator.isReadyForOneTap {
+                        if !coordinator.hasVaultSession || coordinator.pairingSummary == nil {
                             setupChecklistCard
                         }
 
+                        selfAppCard
+
                         ipaSection
+
+                        if !coordinator.unmanagedSideloadedApps.isEmpty {
+                            unmanagedAppsCard
+                        }
                     }
                     .padding(.horizontal, 18)
                     .padding(.bottom, 30)
@@ -607,17 +777,9 @@ struct ContentView: View {
             setupRow(
                 done: coordinator.pairingSummary != nil,
                 title: "Файл .mobiledevicepairing",
-                detail: coordinator.pairingSummary?.udid ?? "Импортируйте один раз из ПК Signflow"
+                detail: coordinator.pairingSummary?.udid ?? "Импортируйте один раз или поставьте через ПК Signflow"
             ) {
                 coordinator.activeSheet = .settings
-            }
-
-            setupRow(
-                done: !coordinator.ipaItems.isEmpty,
-                title: "Приложения IPA",
-                detail: coordinator.ipaItems.isEmpty ? "Выберите один или несколько .ipa" : "Готово файлов: \(coordinator.ipaItems.count)"
-            ) {
-                showFileImporter = true
             }
         }
         .padding(14)
@@ -660,6 +822,78 @@ struct ContentView: View {
         .buttonStyle(.plain)
     }
 
+    private var selfAppCard: some View {
+        let profile = coordinator.selfProfile
+        let badge = LocalStore.expiryBadge(forDate: profile.expirationDate)
+
+        return HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(SignflowPalette.chipReadyFill)
+                    .frame(width: 38, height: 38)
+                Image(systemName: "sparkles")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(SignflowPalette.wordmark)
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text("\(profile.appName) (это приложение)")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(SignflowPalette.glassCardText)
+                        .lineLimit(1)
+                }
+
+                Text(profile.bundleId)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundColor(SignflowPalette.glassCardSubtext)
+                    .lineLimit(1)
+
+                HStack(spacing: 6) {
+                    Text(badge.text)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(badge.isWarning ? SignflowPalette.feedbackError : SignflowPalette.feedbackOk)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            Capsule(style: .continuous)
+                                .fill(Color.white.opacity(0.10))
+                        )
+
+                    Text(coordinator.autoRefreshSelf ? "Авто" : "Вручную")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(SignflowPalette.glassCardSubtext)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                Task { await coordinator.refreshSelfOnly() }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(SignflowPalette.glassCardText)
+                    .frame(width: 34, height: 34)
+                    .background(Circle().fill(Color.white.opacity(0.10)))
+            }
+            .buttonStyle(.plain)
+            .disabled(coordinator.isRefreshing)
+            .accessibilityLabel("Обновить сам Signflow")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(SignflowPalette.glassCardFill.opacity(0.92))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(SignflowPalette.chipReadyBorder.opacity(0.85), lineWidth: 1)
+        )
+    }
+
     private var ipaSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             if coordinator.ipaItems.isEmpty {
@@ -676,10 +910,10 @@ struct ContentView: View {
         HStack(spacing: 14) {
             IpaParcelIcon(size: 38)
             VStack(alignment: .leading, spacing: 3) {
-                Text("Нет добавленных IPA")
+                Text("Нет дополнительных IPA")
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(SignflowPalette.glassCardText)
-                Text("Нажмите «Добавить IPA», чтобы обновлять подпись на 7 дней прямо с телефона.")
+                Text("Приложения, установленные через ПК Signflow, попадают сюда автоматически. Либо добавьте .ipa вручную.")
                     .font(.system(size: 12))
                     .foregroundColor(SignflowPalette.glassCardSubtext)
                     .fixedSize(horizontal: false, vertical: true)
@@ -695,6 +929,48 @@ struct ContentView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .stroke(SignflowPalette.glassCardBorder, lineWidth: 1)
+        )
+    }
+
+    private var unmanagedAppsCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("На iPhone (нужен .ipa для автообновления)")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(SignflowPalette.glassCardText)
+
+            ForEach(coordinator.unmanagedSideloadedApps) { app in
+                HStack(spacing: 8) {
+                    Image(systemName: "app.dashed")
+                        .font(.system(size: 13))
+                        .foregroundColor(SignflowPalette.glassCardSubtext)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(app.name)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(SignflowPalette.glassCardText)
+                            .lineLimit(1)
+                        Text("\(app.bundleId) · \(app.version)")
+                            .font(.system(size: 11))
+                            .foregroundColor(SignflowPalette.glassCardSubtext)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                }
+            }
+
+            Text("Установите их повторно через ПК Signflow или добавьте файл .ipa выше — песочница iOS не позволяет забрать чужой бинарник с устройства.")
+                .font(.system(size: 11))
+                .foregroundColor(SignflowPalette.glassCardSubtext)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(SignflowPalette.glassCardFill.opacity(0.76))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(SignflowPalette.glassCardBorder.opacity(0.75), lineWidth: 1)
         )
     }
 

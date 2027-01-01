@@ -636,6 +636,25 @@ class Installer:
             udid, bundle_id, mux_device_id=mux_device_id
         )
 
+    def sync_ipa_to_companion(
+        self,
+        udid: str,
+        ipa_path: Path | None,
+        *,
+        transport: str = "USB",
+        mux_device_id: int | None = None,
+        remote_name: str | None = None,
+        provision_pairing: bool = False,
+    ) -> devices.CompanionSyncOutcome:
+        return devices.sync_companion_ipa(
+            udid,
+            ipa_path,
+            transport=transport,
+            mux_device_id=mux_device_id,
+            remote_name=remote_name,
+            provision_pairing=provision_pairing,
+        )
+
     def close(self) -> None:
         with self._ensure_lock():
             owns_mux = bool(self.__dict__.get("_owns_usbmux", False))

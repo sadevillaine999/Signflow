@@ -79,6 +79,17 @@ class CompanionProvisionOutcome:
     bytes_written: int
 
 
+@dataclass(frozen=True, slots=True)
+class CompanionSyncOutcome:
+    udid: str
+    synced: bool
+    bundle_id: str
+    ipa_remote_path: str | None
+    ipa_bytes: int | None
+    pairing_provisioned: bool
+    reason: str = ""
+
+
 def _require_udid(udid: str) -> str:
     if not usb._valid_udid(udid):
         raise ValueError("Недопустимый идентификатор устройства (UDID).")
@@ -327,6 +338,35 @@ def export_pairing(udid: str, dest: Path) -> PairingExportOutcome:
     )
 
 
+def _matches_companion_bundle(returned_bundle: str, requested_bundle: str) -> bool:
+    if returned_bundle == requested_bundle:
+        return True
+    if not returned_bundle.startswith(f"{requested_bundle}."):
+        return False
+    if returned_bundle.casefold().endswith(".tunnel"):
+        return False
+    if requested_bundle == "app.signflow.refresh" and (
+        returned_bundle == "app.signflow.refresh.full"
+        or returned_bundle.startswith("app.signflow.refresh.full.")
+    ):
+        return False
+    return True
+
+
+def _sanitize_companion_remote_name(raw_name: str) -> str:
+    trimmed = raw_name.strip()
+    if (
+        not trimmed
+        or trimmed in (".", "..")
+        or len(trimmed.encode("utf-8")) > 180
+        or any(ch in trimmed for ch in ("/", "\\", ":", "\x00"))
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in trimmed)
+        or not trimmed.casefold().endswith(".ipa")
+    ):
+        raise ValueError("Некорректное имя файла IPA для отправки в Signflow на iPhone.")
+    return trimmed
+
+
 def provision_companion(
     udid: str,
     bundle_id: str = DEFAULT_COMPANION_BUNDLE_ID,
@@ -345,9 +385,9 @@ def provision_companion(
             raise ValueError("Недопустимый идентификатор подключения USB.")
         req["mux_device_id"] = mux_device_id
     res = usb._routed_bridge(req, timeout=30)
-    if (
-        res.get("event") != "companion_provisioned"
-        or str(res.get("bundle_id") or "") != clean_bundle
+    returned_bundle = str(res.get("bundle_id") or "")
+    if res.get("event") != "companion_provisioned" or not _matches_companion_bundle(
+        returned_bundle, clean_bundle
     ):
         raise ValueError("Не удалось передать pairing в контейнер приложения на iPhone.")
     raw_bytes = res.get("bytes")
@@ -355,7 +395,77 @@ def provision_companion(
         raise ValueError("Некорректный размер переданного pairing.")
     return CompanionProvisionOutcome(
         udid=clean_udid,
-        bundle_id=clean_bundle,
+        bundle_id=returned_bundle,
         remote_path=str(res.get("remote_path") or "/Documents/pairing.mobiledevicepairing"),
         bytes_written=raw_bytes,
+    )
+
+
+def sync_companion_ipa(
+    udid: str,
+    ipa_path: Path | None,
+    *,
+    transport: str = "USB",
+    mux_device_id: int | None = None,
+    remote_name: str | None = None,
+    provision_pairing: bool = False,
+) -> CompanionSyncOutcome:
+    clean_udid = _require_udid(udid)
+    clean_route = _require_route(transport)
+    req: dict[str, Any] = {
+        "action": "sync_companion",
+        "udid": clean_udid,
+        "transport": clean_route,
+        "provision_pairing": bool(provision_pairing and clean_route == "USB"),
+    }
+    if mux_device_id is not None:
+        if not usb.valid_mux_id(mux_device_id):
+            raise ValueError("Недопустимый идентификатор подключения USB.")
+        req["mux_device_id"] = mux_device_id
+    if ipa_path is not None:
+        if (
+            not isinstance(ipa_path, Path)
+            or not ipa_path.name
+            or ipa_path.suffix.casefold() != ".ipa"
+        ):
+            raise ValueError("Для синхронизации требуется файл .ipa.")
+        archive.reject_reparse_ancestors(ipa_path)
+        if ipa_path.is_symlink() or archive.is_reparse_point(ipa_path):
+            raise ValueError("Символические ссылки в пути к IPA не допускаются.")
+        if not ipa_path.is_file():
+            raise ValueError("Файл IPA для синхронизации не найден.")
+        chosen = remote_name if remote_name is not None else ipa_path.name
+        clean_remote = _sanitize_companion_remote_name(chosen)
+        req["ipa_path"] = str(ipa_path)
+        req["remote_name"] = clean_remote
+    elif not req["provision_pairing"]:
+        raise ValueError("Не указан IPA или задача передачи pairing.")
+
+    res = usb._routed_bridge(req, timeout=180)
+    ev = res.get("event")
+    if ev == "companion_sync_skipped":
+        return CompanionSyncOutcome(
+            udid=clean_udid,
+            synced=False,
+            bundle_id="",
+            ipa_remote_path=None,
+            ipa_bytes=None,
+            pairing_provisioned=False,
+            reason=str(res.get("reason") or "skipped"),
+        )
+    if ev != "companion_synced":
+        raise ValueError("Не удалось синхронизировать IPA с приложением Signflow на iPhone.")
+    returned_bundle = str(res.get("bundle_id") or "")
+    if not returned_bundle:
+        raise ValueError("Мост не вернул bundle ID приложения Signflow на iPhone.")
+    raw_path = res.get("ipa_remote_path")
+    raw_bytes = res.get("ipa_bytes")
+    return CompanionSyncOutcome(
+        udid=clean_udid,
+        synced=True,
+        bundle_id=returned_bundle,
+        ipa_remote_path=str(raw_path) if isinstance(raw_path, str) and raw_path else None,
+        ipa_bytes=raw_bytes if type(raw_bytes) is int else None,
+        pairing_provisioned=bool(res.get("pairing_provisioned")),
+        reason="",
     )

@@ -54,6 +54,7 @@ struct RefreshConfig: Codable, Equatable, Sendable {
     let sealedAccountEnvelope: String
     let storageDir: String
     let ipaPaths: [String]
+    let selfAppBundlePath: String?
     let anisetteUrl: String?
 
     enum CodingKeys: String, CodingKey {
@@ -65,7 +66,32 @@ struct RefreshConfig: Codable, Equatable, Sendable {
         case sealedAccountEnvelope = "sealed_account_envelope"
         case storageDir = "storage_dir"
         case ipaPaths = "ipa_paths"
+        case selfAppBundlePath = "self_app_bundle_path"
         case anisetteUrl = "anisette_url"
+    }
+
+    init(
+        loopbackHost: String,
+        lockdownPort: UInt16,
+        pairingPath: String,
+        vaultKeyB64: String,
+        vaultAad: String,
+        sealedAccountEnvelope: String,
+        storageDir: String,
+        ipaPaths: [String],
+        selfAppBundlePath: String? = nil,
+        anisetteUrl: String?
+    ) {
+        self.loopbackHost = loopbackHost
+        self.lockdownPort = lockdownPort
+        self.pairingPath = pairingPath
+        self.vaultKeyB64 = vaultKeyB64
+        self.vaultAad = vaultAad
+        self.sealedAccountEnvelope = sealedAccountEnvelope
+        self.storageDir = storageDir
+        self.ipaPaths = ipaPaths
+        self.selfAppBundlePath = selfAppBundlePath
+        self.anisetteUrl = anisetteUrl
     }
 }
 
@@ -109,12 +135,36 @@ struct InstalledDeviceApp: Codable, Equatable, Sendable, Identifiable {
     let name: String
     let version: String
     let build: String
+    let signerIdentity: String
+
+    var isSideloaded: Bool {
+        let lower = signerIdentity.lowercased()
+        return lower.contains("apple development") || lower.contains("iphone developer")
+    }
 
     enum CodingKeys: String, CodingKey {
         case bundleId = "bundle_id"
         case name
         case version
         case build
+        case signerIdentity = "signer_identity"
+    }
+
+    init(bundleId: String, name: String, version: String, build: String, signerIdentity: String = "") {
+        self.bundleId = bundleId
+        self.name = name
+        self.version = version
+        self.build = build
+        self.signerIdentity = signerIdentity
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.bundleId = try c.decode(String.self, forKey: .bundleId)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.version = try c.decode(String.self, forKey: .version)
+        self.build = try c.decode(String.self, forKey: .build)
+        self.signerIdentity = try c.decodeIfPresent(String.self, forKey: .signerIdentity) ?? ""
     }
 }
 

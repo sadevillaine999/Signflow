@@ -25,7 +25,13 @@ enum TunnelControllerError: LocalizedError, Sendable {
 enum TunnelController {
     static let loopbackHost = "10.7.0.1"
     static let lockdowndPort: UInt16 = 62078
-    static let tunnelBundleID = "app.signflow.refresh.full.tunnel"
+    static var tunnelBundleID: String {
+        let base = Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let base, !base.isEmpty {
+            return "\(base).tunnel"
+        }
+        return "app.signflow.refresh.full.tunnel"
+    }
 
     static var mode: TunnelMode {
         #if SIGNFLOW_EMBEDDED_TUNNEL

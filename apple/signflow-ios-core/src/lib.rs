@@ -447,6 +447,7 @@ mod tests {
             sealed_account_envelope: "env".into(),
             storage_dir: ".".into(),
             ipa_paths: Vec::new(),
+            self_app_bundle_path: None,
             anisette_url: None,
         };
         assert!(refresh_configured_apps(&base).await.is_err());
@@ -459,5 +460,95 @@ mod tests {
         let mut non_ipa = base;
         non_ipa.ipa_paths = vec!["not_an_ipa.txt".into()];
         assert!(refresh_configured_apps(&non_ipa).await.is_err());
+    }
+
+    #[test]
+    fn q9_self_app_copy_strips_signature_and_blocks_symlinks_and_non_app() {
+        use crate::refresh::{prepare_writable_app_copy, validate_self_app_path};
+
+        let dir = TempDir::new().unwrap();
+        let src_app = dir.path().join("SignflowRefresh.app");
+        let code_sig = src_app.join("_CodeSignature");
+        let plugins_dir = src_app.join("PlugIns").join("Sub.appex");
+        std::fs::create_dir_all(&code_sig).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::write(src_app.join("Info.plist"), b"plist-main").unwrap();
+        std::fs::write(src_app.join("SignflowRefresh"), b"macho").unwrap();
+        std::fs::write(src_app.join("embedded.mobileprovision"), b"old-profile").unwrap();
+        std::fs::write(code_sig.join("CodeResources"), b"old-resources").unwrap();
+        std::fs::write(plugins_dir.join("Info.plist"), b"plist-ext").unwrap();
+
+        let validated = validate_self_app_path(src_app.to_str().unwrap()).unwrap();
+        assert_eq!(validated, src_app);
+
+        let stage_parent = dir.path().join("staging");
+        let staged_root;
+        {
+            let (copy_app, guard) = prepare_writable_app_copy(&validated, &stage_parent).unwrap();
+            staged_root = copy_app.parent().unwrap().to_path_buf();
+            assert!(copy_app.join("Info.plist").is_file());
+            assert!(copy_app.join("SignflowRefresh").is_file());
+            assert!(copy_app.join("PlugIns").join("Sub.appex").join("Info.plist").is_file());
+            assert!(!copy_app.join("_CodeSignature").exists());
+            assert!(!copy_app.join("embedded.mobileprovision").exists());
+            drop(guard);
+        }
+        assert!(!staged_root.exists(), "TempDirGuard must clean staged copy on drop");
+
+        let non_app = dir.path().join("NotAppDir");
+        std::fs::create_dir_all(&non_app).unwrap();
+        std::fs::write(non_app.join("Info.plist"), b"plist").unwrap();
+        assert!(validate_self_app_path(non_app.to_str().unwrap()).is_err());
+
+        let missing_info = dir.path().join("Broken.app");
+        std::fs::create_dir_all(&missing_info).unwrap();
+        assert!(validate_self_app_path(missing_info.to_str().unwrap()).is_err());
+
+        #[cfg(unix)]
+        {
+            let ext_file = dir.path().join("outside.txt");
+            std::fs::write(&ext_file, b"secret").unwrap();
+            std::os::unix::fs::symlink(&ext_file, src_app.join("leak.txt")).unwrap();
+            assert!(prepare_writable_app_copy(&src_app, &stage_parent).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn q10_refresh_config_validates_self_app_bundle_path_and_allows_self_only() {
+        use crate::refresh::{RefreshConfig, refresh_configured_apps};
+
+        let dir = TempDir::new().unwrap();
+        let bad_file = dir.path().join("fake.app");
+        std::fs::write(&bad_file, b"not a directory").unwrap();
+
+        let json_payload = format!(
+            r#"{{
+                "loopback_host": "10.7.0.1",
+                "pairing_path": "{}",
+                "vault_key_b64": "{}",
+                "vault_aad": "aad",
+                "sealed_account_envelope": "env",
+                "storage_dir": "{}",
+                "ipa_paths": [],
+                "self_app_bundle_path": "{}"
+            }}"#,
+            dir.path().join("missing.mobiledevicepairing").to_string_lossy().replace('\\', "\\\\"),
+            STANDARD.encode([0x11u8; 32]),
+            dir.path().to_string_lossy().replace('\\', "\\\\"),
+            bad_file.to_string_lossy().replace('\\', "\\\\")
+        );
+        let parsed: RefreshConfig = serde_json::from_str(&json_payload).unwrap();
+        assert!(parsed.ipa_paths.is_empty());
+        assert_eq!(parsed.self_app_bundle_path.as_deref(), Some(bad_file.to_str().unwrap()));
+        assert!(refresh_configured_apps(&parsed).await.is_err());
+
+        let valid_self = dir.path().join("Signflow.app");
+        std::fs::create_dir_all(&valid_self).unwrap();
+        std::fs::write(valid_self.join("Info.plist"), b"plist").unwrap();
+        let mut with_valid_self = parsed;
+        with_valid_self.self_app_bundle_path = Some(valid_self.to_string_lossy().into_owned());
+        // Must pass path validation and fail later at missing pairing file, proving empty ipa_paths + valid self_app_bundle_path is accepted.
+        let err = refresh_configured_apps(&with_valid_self).await.unwrap_err().to_string();
+        assert!(!err.contains("self_app_bundle_path"), "unexpected self validation error: {err}");
     }
 }
