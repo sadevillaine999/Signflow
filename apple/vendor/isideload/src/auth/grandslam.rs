@@ -238,11 +238,11 @@ impl GrandSlam {
         );
         headers.insert(
             "X-Apple-Client-App-Name",
-            HeaderValue::from_static("Xcode"),
+            HeaderValue::from_static("isideload"),
         );
         headers.insert(
             "X-Apple-I-Client-Bundle-Id",
-            HeaderValue::from_static("com.apple.dt.Xcode"),
+            HeaderValue::from_static("me.nabdev.isideload"),
         );
         headers.insert(
             "X-Xcode-Version",
@@ -254,7 +254,7 @@ impl GrandSlam {
         );
         headers.insert(
             "X-Apple-I-SRL-NO",
-            HeaderValue::from_static("C02000000000"),
+            HeaderValue::from_static("C02000010000"),
         );
 
         Ok(headers)
@@ -338,16 +338,20 @@ mod audit_tests {
     }
 
     #[test]
-    fn base_headers_and_cpd_include_xcode_identity_for_20970_fix() {
+    fn base_headers_include_updated_identity_and_nonzero_serial_for_20970_fix() {
         let info = AnisetteClientInfo {
             client_info: "<MacBookPro17,1> <Mac OS X;27.2.1;26B131> <com.apple.AuthKit/1 (com.apple.akd/1.0)>".into(),
             user_agent: "akd/1.0 CFNetwork/3896.200.61 Darwin/27.2.0".into(),
         };
-        let headers = GrandSlam::base_headers(&info, false).unwrap();
-        assert_eq!(headers["X-Apple-Client-App-Name"], "Xcode");
-        assert_eq!(headers["X-Apple-I-Client-Bundle-Id"], "com.apple.dt.Xcode");
-        assert_eq!(headers["X-Apple-I-SRL-NO"], "C02000000000");
-        assert_eq!(headers["X-Apple-App-Info"], "com.apple.gs.xcode.auth");
+        for sms in [false, true] {
+            let headers = GrandSlam::base_headers(&info, sms).unwrap();
+            assert_eq!(headers["X-Apple-Client-App-Name"], "isideload");
+            assert_eq!(headers["X-Apple-I-Client-Bundle-Id"], "me.nabdev.isideload");
+            assert_eq!(headers["X-Apple-I-SRL-NO"], "C02000010000");
+            assert_ne!(headers["X-Apple-I-SRL-NO"], "C02000000000");
+            assert_eq!(headers["X-Xcode-Version"], "27.0 (27A5218g)");
+            assert_eq!(headers["X-Apple-App-Info"], "com.apple.gs.xcode.auth");
+        }
         assert_eq!(crate::anisette::remote_v3::ANISETTE_STATE_KEY, "ani_state_3");
     }
 }
